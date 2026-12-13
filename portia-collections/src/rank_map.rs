@@ -13,6 +13,7 @@
 //! keys. With every key `()` they're all a tree needs, and that's
 //! [`RankVec`](crate::rank_vec::RankVec).
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
@@ -496,6 +497,157 @@ fn check<K: Ord, V, const B: usize>(
                 total += len;
             }
             total
+        }
+    }
+}
+
+impl<K: Ord, V: PartialEq, const B: usize> RankMap<K, V, B> {
+    /// What changed from this version to `other`, in key order. A subtree
+    /// the two share is skipped whole, so when one was made by editing the
+    /// other, the diff costs what the edits did, not the size of the map.
+    pub fn diff<'a>(&'a self, other: &'a Self) -> Diff<'a, K, V> {
+        Diff {
+            old: Cursor::new(&self.root),
+            new: Cursor::new(&other.root),
+        }
+    }
+}
+
+/// One difference between two versions of a [`RankMap`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiffItem<'a, K, V> {
+    Add(&'a K, &'a V),
+    Update { key: &'a K, old: &'a V, new: &'a V },
+    Remove(&'a K, &'a V),
+}
+
+/// The differences between two versions of a [`RankMap`], in key order.
+pub struct Diff<'a, K, V> {
+    old: Cursor<'a, K, V>,
+    new: Cursor<'a, K, V>,
+}
+
+impl<K, V> Diff<'_, K, V> {
+    /// The nodes opened so far, on both sides: what the diff has cost.
+    #[doc(hidden)]
+    pub fn opened(&self) -> usize {
+        self.old.opened + self.new.opened
+    }
+}
+
+impl<'a, K: Ord, V: PartialEq> Iterator for Diff<'a, K, V> {
+    type Item = DiffItem<'a, K, V>;
+
+    fn next(&mut self) -> Option<DiffItem<'a, K, V>> {
+        loop {
+            match (self.old.peek(), self.new.peek()) {
+                (None, None) => return None,
+                (Some(Peek::Node(a, _)), Some(Peek::Node(b, _))) if Arc::ptr_eq(a, b) => {
+                    // Everything before it is behind both sides, so it's
+                    // the same entries at the same point of each.
+                    self.old.step();
+                    self.new.step();
+                }
+                // The taller opens, the old when they're level, which
+                // leaves the new taller: so the two come level, and their
+                // children can match.
+                (Some(Peek::Node(_, a)), Some(Peek::Node(_, b))) if a < b => self.new.open(),
+                (Some(Peek::Node(..)), _) => self.old.open(),
+                (_, Some(Peek::Node(..))) => self.new.open(),
+                (Some(Peek::Entry((k, old))), Some(Peek::Entry((key, new)))) => match k.cmp(key) {
+                    Ordering::Less => {
+                        self.old.step();
+                        return Some(DiffItem::Remove(k, old));
+                    }
+                    Ordering::Greater => {
+                        self.new.step();
+                        return Some(DiffItem::Add(key, new));
+                    }
+                    Ordering::Equal => {
+                        self.old.step();
+                        self.new.step();
+                        if old != new {
+                            return Some(DiffItem::Update { key, old, new });
+                        }
+                    }
+                },
+                (Some(Peek::Entry((k, v))), None) => {
+                    self.old.step();
+                    return Some(DiffItem::Remove(k, v));
+                }
+                (None, Some(Peek::Entry((k, v)))) => {
+                    self.new.step();
+                    return Some(DiffItem::Add(k, v));
+                }
+            }
+        }
+    }
+}
+
+/// One side of a diff: what's left of its tree, as the subtrees and
+/// entries still to visit, in key order.
+struct Cursor<'a, K, V> {
+    stack: Vec<Frame<'a, K, V>>,
+    opened: usize,
+}
+
+enum Frame<'a, K, V> {
+    /// Subtrees, all of one height: a leaf's is 0.
+    Nodes(&'a [Arc<Node<K, V>>], usize),
+    Entries(&'a [(K, V)]),
+}
+
+/// What comes next on one side: a subtree, and its height, or an entry.
+enum Peek<'a, K, V> {
+    Node(&'a Arc<Node<K, V>>, usize),
+    Entry(&'a (K, V)),
+}
+
+impl<'a, K, V> Cursor<'a, K, V> {
+    fn new(root: &'a Arc<Node<K, V>>) -> Self {
+        let mut height = 0;
+        let mut node = &**root;
+        while let Node::Branch(b) = node {
+            node = &b.children[0];
+            height += 1;
+        }
+        Cursor {
+            stack: vec![Frame::Nodes(std::slice::from_ref(root), height)],
+            opened: 0,
+        }
+    }
+
+    fn peek(&mut self) -> Option<Peek<'a, K, V>> {
+        loop {
+            match *self.stack.last()? {
+                Frame::Nodes([node, ..], height) => return Some(Peek::Node(node, height)),
+                Frame::Entries([entry, ..]) => return Some(Peek::Entry(entry)),
+                _ => {
+                    self.stack.pop();
+                }
+            }
+        }
+    }
+
+    /// Steps past what `peek` gave.
+    fn step(&mut self) {
+        match self.stack.last_mut() {
+            Some(Frame::Nodes(nodes, _)) => *nodes = &nodes[1..],
+            Some(Frame::Entries(entries)) => *entries = &entries[1..],
+            None => unreachable!("a step past the end"),
+        }
+    }
+
+    /// Steps into the subtree `peek` gave: what it holds comes next.
+    fn open(&mut self) {
+        let Some(&mut Frame::Nodes(nodes, height)) = self.stack.last_mut() else {
+            unreachable!("only a subtree opens");
+        };
+        self.step();
+        self.opened += 1;
+        match &*nodes[0] {
+            Node::Leaf(entries) => self.stack.push(Frame::Entries(entries)),
+            Node::Branch(b) => self.stack.push(Frame::Nodes(&b.children, height - 1)),
         }
     }
 }
