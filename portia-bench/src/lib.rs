@@ -5,6 +5,14 @@
 //! baseline on realistic per-node payloads of 50 to 100 nanoseconds; the
 //! trivial-payload numbers are reported as information. The UI shape needs
 //! switches and lands with them.
+//!
+//! [`build`] holds what the build benchmarks measure: one entrypoint's
+//! calls, into a graph of a given size. [`growth`] holds what the `shapes`
+//! bench's `growth` group measures: a build that crosses one of the
+//! arena's doublings, next to one that doesn't and one that reserved.
+
+pub mod build;
+pub mod growth;
 
 use std::cell::Cell as StdCell;
 use std::hint::black_box;
@@ -34,7 +42,7 @@ fn first(x: u64) -> u64 {
 }
 #[inline(always)]
 fn keep(x: &u64) -> bool {
-    x % 7 != 0
+    !x.is_multiple_of(7)
 }
 #[inline(always)]
 fn last(x: u64) -> u64 {
@@ -109,12 +117,17 @@ pub struct Frame {
 
 impl Frame {
     pub fn new() -> Self {
+        Self::with_inputs(FRAME_INPUTS)
+    }
+
+    /// The frame shape with `n` inputs in place of [`FRAME_INPUTS`].
+    pub fn with_inputs(n: usize) -> Self {
         let mut graph = Runtime::local();
         let (inputs, outs) = graph.build(|b| {
             let (open, _open_in) = b.input_cell(true);
-            let mut inputs = Vec::with_capacity(FRAME_INPUTS);
-            let mut outs = Vec::with_capacity(FRAME_INPUTS * 4);
-            for _ in 0..FRAME_INPUTS {
+            let mut inputs = Vec::with_capacity(n);
+            let mut outs = Vec::with_capacity(n * 4);
+            for _ in 0..n {
                 let (x, x_in) = b.input::<u64>();
                 let x = x.share(b);
                 let left = x.map(|v| v + 1).share(b);
@@ -144,6 +157,42 @@ impl Frame {
                 tx.send(*input, k + i as u64);
             }
         });
+    }
+
+    /// The frame's sends unbatched: one transaction per input, through
+    /// [`Runtime::send`]. The propagation work is the frame's, so the
+    /// difference from [`frame`](Frame::frame) is the fixed cost of
+    /// [`FRAME_INPUTS`] − 1 extra transactions on a large graph.
+    pub fn unbatched_send(&mut self, k: u64) {
+        for (i, input) in self.inputs.iter().enumerate() {
+            self.graph.send(*input, k + i as u64);
+        }
+    }
+
+    /// [`unbatched_send`](Frame::unbatched_send) through
+    /// [`Runtime::transaction`] with one send each, so the difference
+    /// between the two is what the multi-send API costs over `send`.
+    pub fn unbatched_transaction(&mut self, k: u64) {
+        for (i, input) in self.inputs.iter().enumerate() {
+            self.graph.transaction(|tx| tx.send(*input, k + i as u64));
+        }
+    }
+
+    /// One transaction: the first `n` inputs send.
+    pub fn batch(&mut self, n: usize, k: u64) {
+        let inputs = &self.inputs[..n];
+        self.graph.transaction(|tx| {
+            for (i, input) in inputs.iter().enumerate() {
+                tx.send(*input, k + i as u64);
+            }
+        });
+    }
+
+    /// [`batch`](Frame::batch)'s sends unbatched, through [`Runtime::send`].
+    pub fn unbatched_batch(&mut self, n: usize, k: u64) {
+        for (i, input) in self.inputs[..n].iter().enumerate() {
+            self.graph.send(*input, k + i as u64);
+        }
     }
 
     pub fn checksum(&self) -> u64 {
@@ -313,13 +362,32 @@ mod tests {
     #[test]
     fn the_frame_shape_agrees_with_its_baseline() {
         let mut frame = Frame::new();
+        let mut send = Frame::new();
+        let mut transaction = Frame::new();
         let mut base = FrameBaseline::new();
         assert_eq!(frame.graph.live_nodes(), 2 + FRAME_INPUTS * 10);
         for k in 0..5 {
             frame.frame(k);
+            send.unbatched_send(k);
+            transaction.unbatched_transaction(k);
             base.frame(k);
         }
+        // The inputs' islands are independent, so batching cannot change
+        // the result.
         assert_eq!(frame.checksum(), base.checksum());
+        assert_eq!(send.checksum(), base.checksum());
+        assert_eq!(transaction.checksum(), base.checksum());
+    }
+
+    #[test]
+    fn a_batch_agrees_with_its_sends_unbatched() {
+        let mut batched = Frame::with_inputs(300);
+        let mut unbatched = Frame::with_inputs(300);
+        for (k, n) in [1, 10, 100, 300].into_iter().enumerate() {
+            batched.batch(n, k as u64);
+            unbatched.unbatched_batch(n, k as u64);
+        }
+        assert_eq!(batched.checksum(), unbatched.checksum());
     }
 
     #[test]

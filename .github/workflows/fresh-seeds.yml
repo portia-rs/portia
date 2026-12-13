@@ -1,0 +1,52 @@
+name: Property tests on fresh seeds
+
+# CI runs every property test on one fixed seed: portia's own, and the
+# oracle's random programs. This runs them every night with sixteen times
+# as many cases, on a seed nobody chose, to find what the fixed seed
+# doesn't reach (RFD 1). GitHub runs a schedule only from the default
+# branch; workflow_dispatch starts a run by hand.
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  fresh-seed:
+    name: Property tests (fresh seed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/ghc
+      # The seed is chosen here, not by the tests, so the run's page shows
+      # it whether or not anything fails. A failure also prints it, with
+      # the shard and the program.
+      - name: Choose a seed
+        run: |
+          seed=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
+          echo "PROPTEST_RNG_SEED=$seed" >> "$GITHUB_ENV"
+          {
+            echo "Seed: \`PROPTEST_RNG_SEED=$seed\`"
+            echo
+            echo "To rerun:"
+            echo
+            echo "- \`PROPTEST_RNG_SEED=$seed PROPTEST_CASES=4096 cargo test -p portia --release\`"
+            echo "- \`PROPTEST_RNG_SEED=$seed PROPTEST_CASES=16384 cargo test -p portia-oracle --release\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      # PROPTEST_CASES is per test in portia, where proptest's default is
+      # 256, and the programs in all for the oracle, whose default is 1024.
+      - name: Test portia
+        env:
+          PROPTEST_CASES: "4096"
+        run: cargo test -p portia --release
+      # Runs even if portia's tests failed, so one night checks both.
+      - name: Test the oracle
+        if: ${{ !cancelled() }}
+        env:
+          PROPTEST_CASES: "16384"
+        run: cargo test -p portia-oracle --release

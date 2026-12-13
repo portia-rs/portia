@@ -19,5 +19,18 @@ quote = "1"
 syn = { version = "2", features = ["full"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 critical-section = "1"
-criterion = "0.5"
-gungraun = "=0.19.4"
+criterion = "0.8"
+gungraun = "=0.20.0"
+
+# Fat LTO and one codegen unit, for the regression gate. By default rustc
+# splits each crate into units and optimizes them apart, and new code
+# anywhere can move the split, and with it what gets inlined into a benchmark
+# it never touched. Fat LTO optimizes the whole program as one module, and one
+# unit removes what the split still decides before that. Inlining still
+# depends on the rest of the program, such as how many places call a
+# function, so a count can still move when code outside its benchmark
+# changes. Only `cargo bench` builds with this, and a crate depending on
+# portia never sees it.
+[profile.bench]
+lto = "fat"
+codegen-units = 1

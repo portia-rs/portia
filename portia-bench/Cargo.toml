@@ -4,13 +4,15 @@ description = "The three benchmark shapes, their imperative baselines, and the C
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
 publish = false
 
 [dependencies]
-portia.workspace = true
+# bench-internals for the build benchmarks' tests: they check that a
+# benchmark's build doesn't grow the arena it measures in.
+portia = { workspace = true, features = ["bench-internals"] }
 
 [dev-dependencies]
 criterion.workspace = true
@@ -24,4 +26,5 @@ harness = false
 # Instruction counts, run in CI: the regression gate.
 [[bench]]
 name = "regression"
+path = "benches/regression/main.rs"
 harness = false

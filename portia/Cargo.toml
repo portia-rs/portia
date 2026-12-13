@@ -30,6 +30,9 @@ statistics = []
 # every node kind the engine has so far, so that a library build for a
 # bare-metal target pushes the generic engine through code generation.
 smoke = []
+# Not API: `Runtime::arena_capacity`, for portia-bench's tests that check a
+# benchmark's build doesn't grow the arena it measures in.
+bench-internals = []
 
 [dependencies]
 portia-derive = { workspace = true, optional = true }

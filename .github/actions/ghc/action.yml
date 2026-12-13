@@ -1,0 +1,25 @@
+name: GHC for the oracle
+description: >
+  Installs a pinned GHC through GHCup, and HUnit for it through cabal, for
+  portia-oracle's tests, and sets PORTIA_GHC for the job's later steps so
+  the tests run this GHC whatever else is on the PATH.
+
+runs:
+  using: composite
+  steps:
+    # The runner image ships this version through GHCup, so the install is a
+    # no-op until the image moves on; then GHCup downloads it. cabal install
+    # --lib writes this GHC's default environment, which GHC reads whenever
+    # it runs, and which exposes only the packages it lists. So it lists
+    # every package the oracle imports from besides base: HUnit, and
+    # containers and deepseq at the versions that came with GHC.
+    - name: Install GHC 9.14.1 and HUnit
+      shell: bash
+      run: |
+        ghcup install ghc 9.14.1
+        ghc-9.14.1 --version
+        cabal update
+        cabal install --lib --with-compiler=ghc-9.14.1 \
+          HUnit-1.6.2.0 containers deepseq \
+          --constraint="containers installed" --constraint="deepseq installed"
+        echo "PORTIA_GHC=ghc-9.14.1" >> "$GITHUB_ENV"

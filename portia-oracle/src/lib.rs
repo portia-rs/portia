@@ -32,8 +32,8 @@
 //! process and under a lock file, and GHC's recompilation check makes a
 //! later build quick. Without GHC every such test panics with the install
 //! hint. With `PORTIA_ORACLE=skip` each says that it skipped and returns
-//! instead; continuous integration sets it, because GHC does not run there
-//! (RFD 1).
+//! instead. Continuous integration runs them with GHC on a fixed seed, and
+//! `fresh-seeds.yml` runs them nightly on fresh ones (RFD 1).
 //!
 //! # The interpreter
 //!

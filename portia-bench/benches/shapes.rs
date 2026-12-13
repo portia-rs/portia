@@ -5,7 +5,10 @@
 
 use std::hint::black_box;
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
+};
+use portia_bench::growth::{self, BOUNDARIES, Case};
 use portia_bench::{
     FanOut, FanOutBaseline, Frame, FrameBaseline, Shallow, ShallowBaseline, payload,
 };
@@ -57,6 +60,22 @@ fn frame(c: &mut Criterion) {
         });
         black_box(shape.checksum());
     });
+    // Information, not held to the bar: the baseline has no transactions.
+    for (name, transaction) in [("unbatched_send", false), ("unbatched_transaction", true)] {
+        group.bench_function(BenchmarkId::new("portia", name), |b| {
+            let mut shape = Frame::new();
+            let mut k = 0u64;
+            b.iter(|| {
+                k += 1;
+                if transaction {
+                    shape.unbatched_transaction(black_box(k));
+                } else {
+                    shape.unbatched_send(black_box(k));
+                }
+            });
+            black_box(shape.checksum());
+        });
+    }
     group.bench_function("baseline", |b| {
         let mut base = FrameBaseline::new();
         let mut k = 0u64;
@@ -66,6 +85,37 @@ fn frame(c: &mut Criterion) {
         });
         black_box(base.checksum());
     });
+    group.finish();
+}
+
+/// Islands in the graph [`frame_batch`] sends into, and the batch sizes it
+/// sends. The graph stays the same size so only the batch size changes.
+const BATCH_GRAPH: usize = 10_000;
+const BATCH_SIZES: [usize; 7] = [1, 10, 100, 300, 1000, 3000, 10_000];
+
+/// Information, not held to the bar: the frame shape's cost per input
+/// against how many inputs send in one transaction, next to the same sends
+/// unbatched.
+fn frame_batch(c: &mut Criterion) {
+    let mut group = c.benchmark_group("frame_batch");
+    let mut shape = Frame::with_inputs(BATCH_GRAPH);
+    let mut k = 0u64;
+    for n in BATCH_SIZES {
+        group.throughput(Throughput::Elements(n as u64));
+        group.bench_with_input(BenchmarkId::new("batched", n), &n, |b, &n| {
+            b.iter(|| {
+                k += 1;
+                shape.batch(n, black_box(k));
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("unbatched", n), &n, |b, &n| {
+            b.iter(|| {
+                k += 1;
+                shape.unbatched_batch(n, black_box(k));
+            });
+        });
+    }
+    black_box(shape.checksum());
     group.finish();
 }
 
@@ -92,5 +142,46 @@ fn fan_out(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, the_payload, shallow, frame, fan_out);
+/// Information, not held to the bar: a build of a hundred holds into an
+/// arena a quarter below a capacity boundary (`baseline`), just below it so
+/// the build crosses (`crossing`), and just below it with the hundred
+/// reserved (`reserved`). Read `crossing` and `reserved` as ratios to
+/// `baseline` at the same boundary. See [`portia_bench::growth`].
+///
+/// Most of a crossing's cost is kernel time, remapping and faulting in
+/// pages, which a busy machine makes noisy: run it on an idle one, with
+/// CPU boost off, the performance governor, and no updates, backups or
+/// other programs running.
+///
+/// Each build runs on an arena made in `iter_batched`'s setup and hands it
+/// back, so neither the setup nor the drop is timed.
+fn arena_growth(c: &mut Criterion) {
+    let mut group = c.benchmark_group("growth");
+    group.sampling_mode(SamplingMode::Flat);
+    for boundary in BOUNDARIES {
+        for (name, case) in Case::ALL {
+            group.bench_function(BenchmarkId::new(name, boundary), |b| {
+                b.iter_batched(
+                    || growth::prepare(case, boundary),
+                    |mut p| {
+                        black_box(growth::build(&mut p));
+                        p
+                    },
+                    BatchSize::PerIteration,
+                )
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    the_payload,
+    shallow,
+    frame,
+    frame_batch,
+    fan_out,
+    arena_growth
+);
 criterion_main!(benches);

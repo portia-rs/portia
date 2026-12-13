@@ -34,9 +34,11 @@ jobs:
     name: Test (${{ matrix.profile }})
     runs-on: ubuntu-latest
     env:
-      # GHC does not run in CI (RFD 1), so the oracle's tests say they
-      # skipped instead of panicking with the install hint.
-      PORTIA_ORACLE: skip
+      # The oracle's random programs, and every other property test, run on
+      # one seed, so a run's result is reproducible and a new failure points
+      # at the change that caused it. fresh-seeds.yml runs them all nightly
+      # on fresh seeds.
+      PROPTEST_RNG_SEED: "20261212"
     strategy:
       matrix:
         profile: [debug, release]
@@ -44,6 +46,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The oracle's tests build Oracle.hs with the pinned GHC and HUnit.
+      - uses: ./.github/actions/ghc
       - name: Test
         run: cargo test --workspace --all-features ${{ matrix.profile == 'release' && '--release' || '' }}
 
@@ -93,20 +97,69 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install valgrind and the gungraun runner
+      - name: Install valgrind
         run: |
           sudo apt-get update
           sudo apt-get install -y valgrind
-          cargo install gungraun-runner --version 0.19.4 --locked
+      # The runner refuses a gungraun library of any other version, so each
+      # checkout installs the runner its own lockfile names. On a pull request
+      # that bumps gungraun the base and head need different runners. Each
+      # gungraun release has a runner binary, which takes seconds to fetch
+      # where cargo install takes about a minute to build it. The script
+      # fetches it only for a version whose SHA-256 is pinned below, since a
+      # release's assets can be replaced and a crates.io version can't; any
+      # other version, or a fetch or a check that fails, is built instead.
+      # To pin a version, add its hash from the release's .sha256 file.
+      - name: Write the runner install script
+        run: |
+          cat > "$RUNNER_TEMP/install-runner" <<'EOF'
+          #!/bin/sh
+          set -eu
+          version=$(awk '$0 == "name = \"gungraun\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          if [ -z "$version" ]; then
+            echo "Cargo.lock names no gungraun version" >&2
+            exit 1
+          fi
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ "$("$bin/gungraun-runner" --version 2>/dev/null)" = "gungraun-runner $version" ]; then
+            echo "gungraun-runner $version is already installed"
+            exit 0
+          fi
+          case "$version" in
+            0.20.0) sha256=b3b39d4243e43597512a1f79016a1f38cbf90e5869c0c2535fe4097c69ed91aa ;;
+            *) sha256= ;;
+          esac
+          name="gungraun-runner-v$version-x86_64-unknown-linux-gnu"
+          url="https://github.com/gungraun/gungraun/releases/download/v$version/$name.tar.gz"
+          dir=$(mktemp -d)
+          if [ -n "$sha256" ] &&
+            curl -fsSL --retry 3 -o "$dir/$name.tar.gz" "$url" &&
+            echo "$sha256  $dir/$name.tar.gz" | sha256sum -c - &&
+            tar -xzf "$dir/$name.tar.gz" -C "$dir" &&
+            mkdir -p "$bin" &&
+            install -m 755 "$dir/$name/gungraun-runner" "$bin/gungraun-runner"; then
+            :
+          else
+            echo "No pinned release binary of gungraun-runner $version, so building it" >&2
+            cargo install gungraun-runner --version "$version" --locked --force
+          fi
+          rm -rf "$dir"
+          gungraun-runner --version
+          EOF
+          chmod +x "$RUNNER_TEMP/install-runner"
       - name: Measure the base commit
         run: |
           git checkout --quiet ${{ github.event.pull_request.base.sha }}
           if [ -f portia-bench/Cargo.toml ]; then
+            "$RUNNER_TEMP/install-runner"
             cargo bench -p portia-bench --bench regression
           else
             echo "The base commit has no portia-bench crate, so this run only records the head."
           fi
+      # Only the shapes have a limit, so only a shape's regression fails
+      # this step; the build benchmarks' counts are in its log, unlimited.
       - name: Measure the head commit and compare
         run: |
           git checkout --quiet ${{ github.event.pull_request.head.sha }}
+          "$RUNNER_TEMP/install-runner"
           cargo bench -p portia-bench --bench regression
