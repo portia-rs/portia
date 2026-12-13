@@ -16,7 +16,7 @@ use portia_collections::keyed::{Map, filter};
 use portia_collections::positional::{Edit, Heard, List, Row, listen_list, sorted_by};
 use portia_collections::rank_map::RankMap;
 use proptest::prelude::*;
-use support::{Key, Op, Val, recorder, source};
+use support::{Key, Op, Val, apply, recorder, source};
 
 type SortedRow = Row<u8, Key, Val>;
 
@@ -45,23 +45,6 @@ fn rows_of(rows: &RankMap<(u8, Key), Val>) -> Vec<SortedRow> {
     rows.iter()
         .map(|(&(sort, key), &value)| Row { sort, key, value })
         .collect()
-}
-
-/// The list view's side: its own rows, edited by index.
-fn apply(rows: &mut Vec<SortedRow>, edits: &[Edit<SortedRow>]) {
-    for edit in edits {
-        match edit.clone() {
-            Edit::Insert { index, value } => rows.insert(index, value),
-            Edit::Remove { index } => {
-                rows.remove(index);
-            }
-            Edit::Set { index, value } => rows[index] = value,
-            Edit::Move { from, to } => {
-                let row = rows.remove(from);
-                rows.insert(to, row);
-            }
-        }
-    }
 }
 
 /// A list view's model of `list`, kept by `listen_list`.

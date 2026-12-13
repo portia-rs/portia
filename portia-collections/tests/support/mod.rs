@@ -10,6 +10,7 @@ use imbl::OrdMap;
 use portia::Leaf;
 use portia::prelude::*;
 use portia_collections::keyed::Map;
+use portia_collections::positional::Edit;
 use proptest::prelude::*;
 
 pub type Key = u8;
@@ -58,6 +59,24 @@ pub fn recorder<T: 'static>() -> (Rc<RefCell<Vec<T>>>, impl FnMut(T) + 'static) 
     let log = Rc::new(RefCell::new(Vec::new()));
     let writer = log.clone();
     (log, move |v| writer.borrow_mut().push(v))
+}
+
+/// A list view's side: its own rows, edited by index with `Vec`'s code, so
+/// a wrong index fails against it even if the list agrees with itself.
+pub fn apply<T: Clone>(rows: &mut Vec<T>, edits: &[Edit<T>]) {
+    for edit in edits {
+        match edit.clone() {
+            Edit::Insert { index, value } => rows.insert(index, value),
+            Edit::Remove { index } => {
+                rows.remove(index);
+            }
+            Edit::Set { index, value } => rows[index] = value,
+            Edit::Move { from, to } => {
+                let row = rows.remove(from);
+                rows.insert(to, row);
+            }
+        }
+    }
 }
 
 pub fn value() -> impl Strategy<Value = Val> {

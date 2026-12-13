@@ -7,15 +7,15 @@
 //! edits are recorded as they're made instead. A sorted view of a keyed
 //! collection ([`sorted_by`]) records them as it goes, finding each row's
 //! index as its rank in a [`RankMap`]. A list whose order is itself the
-//! data takes the opt-in path: a [`Recorder`] edits a vector and keeps what
-//! it did. It moves onto the rank map once that has edits by index.
+//! data takes the opt-in path: a [`Recorder`] edits a [`RankVec`] and keeps
+//! what it did.
 
-use imbl::Vector;
 use portia::prelude::*;
 use portia::{Leaf, Listener, Tracer};
 
 use crate::keyed::{Change, Map, changes};
 use crate::rank_map::RankMap;
+use crate::rank_vec::RankVec;
 
 /// One positional edit. Each index refers to the list as the edits before
 /// it in the same batch left it.
@@ -31,18 +31,19 @@ pub enum Edit<T> {
     Move { from: usize, to: usize },
 }
 
-/// Edits a vector and records each edit.
+/// Edits a sequence and records each edit.
 ///
 /// It owns a clone of the version it started from, which shares that
-/// version's structure, so each edit copies only the path it changes.
+/// version's structure, so each edit copies only the path it changes, and
+/// costs O(log n).
 pub struct Recorder<T: Clone> {
-    rows: Vector<T>,
+    rows: RankVec<T>,
     edits: Vec<Edit<T>>,
 }
 
 impl<T: Clone> Recorder<T> {
     /// Starts editing `rows`.
-    pub fn new(rows: Vector<T>) -> Self {
+    pub fn new(rows: RankVec<T>) -> Self {
         Recorder {
             rows,
             edits: Vec::new(),
@@ -50,7 +51,7 @@ impl<T: Clone> Recorder<T> {
     }
 
     /// The rows as the edits so far left them.
-    pub fn rows(&self) -> &Vector<T> {
+    pub fn rows(&self) -> &RankVec<T> {
         &self.rows
     }
 
@@ -79,7 +80,7 @@ impl<T: Clone> Recorder<T> {
     }
 
     /// The new version and the edits that made it from the old one.
-    pub fn finish(self) -> (Vector<T>, Vec<Edit<T>>) {
+    pub fn finish(self) -> (RankVec<T>, Vec<Edit<T>>) {
         (self.rows, self.edits)
     }
 }
