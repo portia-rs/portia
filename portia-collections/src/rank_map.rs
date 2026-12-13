@@ -166,6 +166,115 @@ impl<K: Ord + Clone, V: Clone, const B: usize> RankMap<K, V, B> {
         }
         old
     }
+
+    /// Removes `key`, returning its value. Removing a key that isn't there
+    /// copies nothing, so the map stays the same version.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.get(key)?;
+        let root = Arc::make_mut(&mut self.root);
+        let old = remove::<K, V, B>(root, key);
+        // A merge below can leave the root a branch of one: it gives way.
+        let only = match root {
+            Node::Branch(b) if b.children.len() == 1 => b.children.pop(),
+            _ => None,
+        };
+        if let Some(only) = only {
+            self.root = only;
+        }
+        self.len -= 1;
+        old
+    }
+}
+
+impl<K, V> Node<K, V> {
+    /// A leaf's entries or a branch's children: what must stay within
+    /// `B / 2..=B`.
+    fn width(&self) -> usize {
+        match self {
+            Node::Leaf(entries) => entries.len(),
+            Node::Branch(b) => b.children.len(),
+        }
+    }
+}
+
+fn remove<K: Ord + Clone, V: Clone, const B: usize>(node: &mut Node<K, V>, key: &K) -> Option<V> {
+    match node {
+        Node::Leaf(entries) => {
+            let i = entries.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
+            Some(entries.remove(i).1)
+        }
+        Node::Branch(b) => {
+            let i = b.child(key);
+            let child = Arc::make_mut(&mut b.children[i]);
+            let old = remove::<K, V, B>(child, key)?;
+            let thin = child.width() < B / 2;
+            b.counts[i] -= 1;
+            if thin {
+                rebalance::<K, V, B>(b, i);
+            }
+            Some(old)
+        }
+    }
+}
+
+/// Child `i` of `b` has fallen below half full. With a neighbour it either
+/// fits in one node, and the two merge, or it doesn't, and the two split
+/// what they hold evenly, which leaves both at least half full.
+fn rebalance<K: Ord + Clone, V: Clone, const B: usize>(b: &mut Branch<K, V>, i: usize) {
+    let j = i.saturating_sub(1); // the pair is children j and j + 1
+    if b.children[j].width() + b.children[j + 1].width() <= B {
+        let right = Arc::unwrap_or_clone(b.children.remove(j + 1));
+        let moved = b.counts.remove(j + 1);
+        let sep = b.seps.remove(j);
+        b.counts[j] += moved;
+        match (Arc::make_mut(&mut b.children[j]), right) {
+            (Node::Leaf(l), Node::Leaf(r)) => l.extend(r),
+            (Node::Branch(l), Node::Branch(r)) => {
+                l.seps.push(sep);
+                l.seps.extend(r.seps);
+                l.children.extend(r.children);
+                l.counts.extend(r.counts);
+            }
+            _ => unreachable!("siblings are at one depth"),
+        }
+        return;
+    }
+    let (left, right) = b.children.split_at_mut(j + 1);
+    match (Arc::make_mut(&mut left[j]), Arc::make_mut(&mut right[0])) {
+        (Node::Leaf(l), Node::Leaf(r)) => {
+            let mut all = std::mem::take(l);
+            all.append(r);
+            *r = all.split_off(all.len() / 2);
+            *l = all;
+            b.seps[j] = r[0].0.clone();
+            b.counts[j] = l.len();
+            b.counts[j + 1] = r.len();
+        }
+        (Node::Branch(l), Node::Branch(r)) => {
+            // The parent's separator goes down between the two, and the
+            // one at the new middle comes up.
+            let mut children = std::mem::take(&mut l.children);
+            children.append(&mut r.children);
+            let mut counts = std::mem::take(&mut l.counts);
+            counts.append(&mut r.counts);
+            let mut seps = std::mem::take(&mut l.seps);
+            seps.push(b.seps[j].clone());
+            seps.append(&mut r.seps);
+            let mid = children.len() / 2;
+            r.children = children.split_off(mid);
+            r.counts = counts.split_off(mid);
+            r.seps = seps.split_off(mid);
+            b.seps[j] = seps
+                .pop()
+                .expect("a branch has one separator fewer than children");
+            l.children = children;
+            l.counts = counts;
+            l.seps = seps;
+            b.counts[j] = l.counts.iter().sum();
+            b.counts[j + 1] = r.counts.iter().sum();
+        }
+        _ => unreachable!("siblings are at one depth"),
+    }
 }
 
 /// Inserts into the subtree, returning the value replaced and, if the node

@@ -14,10 +14,16 @@ const KEYS: u16 = 300;
 #[derive(Clone, Debug)]
 enum Op {
     Insert(u16, u8),
+    Remove(u16),
 }
 
+/// Inserts and removes in equal measure, so the tree grows, shrinks and
+/// grows again, through every split and merge.
 fn op() -> impl Strategy<Value = Op> {
-    (0..KEYS, any::<u8>()).prop_map(|(k, v)| Op::Insert(k, v))
+    prop_oneof![
+        (0..KEYS, any::<u8>()).prop_map(|(k, v)| Op::Insert(k, v)),
+        (0..KEYS).prop_map(Op::Remove),
+    ]
 }
 
 fn ops() -> impl Strategy<Value = Vec<Op>> {
@@ -32,6 +38,13 @@ fn step<const B: usize>(
 ) -> Result<(), TestCaseError> {
     match *op {
         Op::Insert(k, v) => prop_assert_eq!(map.insert(k, v), model.insert(k, v)),
+        Op::Remove(k) => {
+            let before = map.clone();
+            prop_assert_eq!(map.remove(&k), model.remove(&k));
+            if before.get(&k).is_none() {
+                prop_assert!(map.ptr_eq(&before), "removing an absent key copied");
+            }
+        }
     }
     Ok(())
 }
@@ -101,6 +114,23 @@ proptest! {
     fn edits_leave_earlier_versions_as_they_were(ops in prop::collection::vec(op(), 0..120)) {
         keeps_old_versions::<4>(&ops)?;
     }
+}
+
+/// Filled in an order that makes a tree several levels deep, then emptied
+/// in another, it shrinks back to an empty leaf with every step valid.
+#[test]
+fn a_tree_emptied_in_any_order_shrinks_back_to_nothing() {
+    let mut map = RankMap::<u32, u32, 4>::new();
+    for i in 0..2_000u32 {
+        map.insert((i * 7) % 2_000, i);
+    }
+    map.check();
+    for i in 0..2_000u32 {
+        let k = (i * 13) % 2_000;
+        assert!(map.remove(&k).is_some());
+        map.check();
+    }
+    assert!(map.is_empty());
 }
 
 #[test]
