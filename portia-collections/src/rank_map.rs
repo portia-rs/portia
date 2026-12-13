@@ -8,6 +8,10 @@
 //! nodes on its path (`Arc::make_mut`), leaving every other version as it
 //! was. `B` is the most entries a leaf holds and the most children a branch
 //! has; every node but the root holds at least `B / 2`.
+//!
+//! The counts alone find a position, so the edits by position work on any
+//! keys. With every key `()` they're all a tree needs, and that's
+//! [`RankVec`](crate::rank_vec::RankVec).
 
 use std::fmt;
 use std::sync::Arc;
@@ -49,6 +53,21 @@ impl<K: Ord, V> Branch<K, V> {
     /// The child whose range holds `key`.
     fn child(&self, key: &K) -> usize {
         self.seps.partition_point(|sep| sep <= key)
+    }
+}
+
+impl<K, V> Branch<K, V> {
+    /// The child that position `index` falls in, and the position within
+    /// it. A position past the end falls in the last child, which is where
+    /// an insert at the end goes.
+    fn locate(&self, mut index: usize) -> (usize, usize) {
+        let last = self.counts.len() - 1;
+        let mut i = 0;
+        while i < last && index >= self.counts[i] {
+            index -= self.counts[i];
+            i += 1;
+        }
+        (i, index)
     }
 }
 
@@ -94,11 +113,8 @@ impl<K, V, const B: usize> RankMap<K, V, B> {
         loop {
             match node {
                 Node::Branch(b) => {
-                    let mut i = 0;
-                    while index >= b.counts[i] {
-                        index -= b.counts[i];
-                        i += 1;
-                    }
+                    let (i, within) = b.locate(index);
+                    index = within;
                     node = &b.children[i];
                 }
                 Node::Leaf(entries) => {
@@ -152,14 +168,8 @@ impl<K: Ord + Clone, V: Clone, const B: usize> RankMap<K, V, B> {
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let root = Arc::make_mut(&mut self.root);
         let (old, split) = insert::<K, V, B>(root, key, value);
-        if let Some((sep, right)) = split {
-            let left = std::mem::replace(root, Node::Leaf(Vec::new()));
-            let counts = vec![left.len(), right.len()];
-            *root = Node::Branch(Branch {
-                seps: vec![sep],
-                children: vec![Arc::new(left), Arc::new(right)],
-                counts,
-            });
+        if let Some(split) = split {
+            grow(root, split);
         }
         if old.is_none() {
             self.len += 1;
@@ -170,9 +180,21 @@ impl<K: Ord + Clone, V: Clone, const B: usize> RankMap<K, V, B> {
     /// Removes `key`, returning its value. Removing a key that isn't there
     /// copies nothing, so the map stays the same version.
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        self.get(key)?;
+        let index = self.rank(key).ok()?;
+        Some(self.remove_at(index).1)
+    }
+}
+
+/// Edits by position. Removing an entry or replacing its value leaves the
+/// keys in order, so any map has these. An insert by position doesn't,
+/// unless the keys are all `()`: only then can an entry go anywhere, so
+/// only [`RankVec`](crate::rank_vec::RankVec), which is that, has it.
+impl<K: Clone, V: Clone, const B: usize> RankMap<K, V, B> {
+    /// Removes the entry at `index` and returns it.
+    pub(crate) fn remove_at(&mut self, index: usize) -> (K, V) {
+        assert!(index < self.len, "removing {index} of {}", self.len);
         let root = Arc::make_mut(&mut self.root);
-        let old = remove::<K, V, B>(root, key);
+        let old = remove_at::<K, V, B>(root, index);
         // A merge below can leave the root a branch of one: it gives way.
         let only = match root {
             Node::Branch(b) if b.children.len() == 1 => b.children.pop(),
@@ -183,6 +205,24 @@ impl<K: Ord + Clone, V: Clone, const B: usize> RankMap<K, V, B> {
         }
         self.len -= 1;
         old
+    }
+
+    /// Replaces the value at `index`, returning the one replaced.
+    pub(crate) fn set_at(&mut self, index: usize, value: V) -> V {
+        assert!(index < self.len, "setting {index} of {}", self.len);
+        set_at(Arc::make_mut(&mut self.root), index, value)
+    }
+}
+
+impl<V: Clone, const B: usize> RankMap<(), V, B> {
+    /// Inserts `value` at `index`, before the entry that was there.
+    pub(crate) fn insert_at(&mut self, index: usize, value: V) {
+        assert!(index <= self.len, "inserting at {index} of {}", self.len);
+        let root = Arc::make_mut(&mut self.root);
+        if let Some(split) = insert_at::<(), V, B>(root, index, ((), value)) {
+            grow(root, split);
+        }
+        self.len += 1;
     }
 }
 
@@ -197,22 +237,29 @@ impl<K, V> Node<K, V> {
     }
 }
 
-fn remove<K: Ord + Clone, V: Clone, const B: usize>(node: &mut Node<K, V>, key: &K) -> Option<V> {
+fn remove_at<K: Clone, V: Clone, const B: usize>(node: &mut Node<K, V>, index: usize) -> (K, V) {
     match node {
-        Node::Leaf(entries) => {
-            let i = entries.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
-            Some(entries.remove(i).1)
-        }
+        Node::Leaf(entries) => entries.remove(index),
         Node::Branch(b) => {
-            let i = b.child(key);
+            let (i, index) = b.locate(index);
             let child = Arc::make_mut(&mut b.children[i]);
-            let old = remove::<K, V, B>(child, key)?;
+            let old = remove_at::<K, V, B>(child, index);
             let thin = child.width() < B / 2;
             b.counts[i] -= 1;
             if thin {
                 rebalance::<K, V, B>(b, i);
             }
-            Some(old)
+            old
+        }
+    }
+}
+
+fn set_at<K: Clone, V: Clone>(node: &mut Node<K, V>, index: usize, value: V) -> V {
+    match node {
+        Node::Leaf(entries) => std::mem::replace(&mut entries[index].1, value),
+        Node::Branch(b) => {
+            let (i, index) = b.locate(index);
+            set_at(Arc::make_mut(&mut b.children[i]), index, value)
         }
     }
 }
@@ -220,7 +267,7 @@ fn remove<K: Ord + Clone, V: Clone, const B: usize>(node: &mut Node<K, V>, key: 
 /// Child `i` of `b` has fallen below half full. With a neighbour it either
 /// fits in one node, and the two merge, or it doesn't, and the two split
 /// what they hold evenly, which leaves both at least half full.
-fn rebalance<K: Ord + Clone, V: Clone, const B: usize>(b: &mut Branch<K, V>, i: usize) {
+fn rebalance<K: Clone, V: Clone, const B: usize>(b: &mut Branch<K, V>, i: usize) {
     let j = i.saturating_sub(1); // the pair is children j and j + 1
     if b.children[j].width() + b.children[j + 1].width() <= B {
         let right = Arc::unwrap_or_clone(b.children.remove(j + 1));
@@ -277,26 +324,22 @@ fn rebalance<K: Ord + Clone, V: Clone, const B: usize>(b: &mut Branch<K, V>, i: 
     }
 }
 
-/// Inserts into the subtree, returning the value replaced and, if the node
-/// overflowed, the separator and the node split off to its right.
-type Inserted<K, V> = (Option<V>, Option<(K, Node<K, V>)>);
+/// A node that overflowed splits in half, and hands up a separator and the
+/// half split off to its right.
+type Split<K, V> = (K, Node<K, V>);
 
+/// Inserts into the subtree, returning the value replaced and the split.
 fn insert<K: Ord + Clone, V: Clone, const B: usize>(
     node: &mut Node<K, V>,
     key: K,
     value: V,
-) -> Inserted<K, V> {
+) -> (Option<V>, Option<Split<K, V>>) {
     match node {
         Node::Leaf(entries) => match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
             Ok(i) => (Some(std::mem::replace(&mut entries[i].1, value)), None),
             Err(i) => {
                 entries.insert(i, (key, value));
-                if entries.len() <= B {
-                    return (None, None);
-                }
-                let right = entries.split_off(entries.len() / 2);
-                let sep = right[0].0.clone();
-                (None, Some((sep, Node::Leaf(right))))
+                (None, split_leaf::<K, V, B>(entries))
             }
         },
         Node::Branch(b) => {
@@ -305,49 +348,103 @@ fn insert<K: Ord + Clone, V: Clone, const B: usize>(
             if old.is_none() {
                 b.counts[i] += 1;
             }
-            let Some((sep, right)) = split else {
-                return (old, None);
-            };
-            let moved = right.len();
-            b.counts[i] -= moved;
-            b.seps.insert(i, sep);
-            b.children.insert(i + 1, Arc::new(right));
-            b.counts.insert(i + 1, moved);
-            if b.children.len() <= B {
-                return (old, None);
-            }
-            let mid = b.children.len() / 2;
-            let children = b.children.split_off(mid);
-            let counts = b.counts.split_off(mid);
-            let seps = b.seps.split_off(mid);
-            let up = b
-                .seps
-                .pop()
-                .expect("a branch has one separator fewer than children");
-            let right = Branch {
-                seps,
-                children,
-                counts,
-            };
-            (old, Some((up, Node::Branch(right))))
+            (old, split.and_then(|split| adopt::<K, V, B>(b, i, split)))
         }
     }
 }
 
-impl<K: Ord + Clone, V: Clone, const B: usize> RankMap<K, V, B> {
+/// Inserts `entry` at position `index` of the subtree, whatever its key.
+fn insert_at<K: Clone, V: Clone, const B: usize>(
+    node: &mut Node<K, V>,
+    index: usize,
+    entry: (K, V),
+) -> Option<Split<K, V>> {
+    match node {
+        Node::Leaf(entries) => {
+            entries.insert(index, entry);
+            split_leaf::<K, V, B>(entries)
+        }
+        Node::Branch(b) => {
+            let (i, index) = b.locate(index);
+            b.counts[i] += 1;
+            let split = insert_at::<K, V, B>(Arc::make_mut(&mut b.children[i]), index, entry);
+            split.and_then(|split| adopt::<K, V, B>(b, i, split))
+        }
+    }
+}
+
+/// A leaf over `B` splits.
+fn split_leaf<K: Clone, V, const B: usize>(entries: &mut Vec<(K, V)>) -> Option<Split<K, V>> {
+    if entries.len() <= B {
+        return None;
+    }
+    let right = entries.split_off(entries.len() / 2);
+    Some((right[0].0.clone(), Node::Leaf(right)))
+}
+
+/// Child `i` of `b` split: the half split off goes in to its right, and if
+/// that puts `b` over `B`, `b` splits in turn.
+fn adopt<K, V, const B: usize>(
+    b: &mut Branch<K, V>,
+    i: usize,
+    (sep, right): Split<K, V>,
+) -> Option<Split<K, V>> {
+    let moved = right.len();
+    b.counts[i] -= moved;
+    b.seps.insert(i, sep);
+    b.children.insert(i + 1, Arc::new(right));
+    b.counts.insert(i + 1, moved);
+    if b.children.len() <= B {
+        return None;
+    }
+    let mid = b.children.len() / 2;
+    let children = b.children.split_off(mid);
+    let counts = b.counts.split_off(mid);
+    let seps = b.seps.split_off(mid);
+    let up = b
+        .seps
+        .pop()
+        .expect("a branch has one separator fewer than children");
+    let right = Branch {
+        seps,
+        children,
+        counts,
+    };
+    Some((up, Node::Branch(right)))
+}
+
+/// The root split: it becomes a branch over its two halves.
+fn grow<K, V>(root: &mut Node<K, V>, (sep, right): Split<K, V>) {
+    let left = std::mem::replace(root, Node::Leaf(Vec::new()));
+    let counts = vec![left.len(), right.len()];
+    *root = Node::Branch(Branch {
+        seps: vec![sep],
+        children: vec![Arc::new(left), Arc::new(right)],
+        counts,
+    });
+}
+
+impl<K: Ord, V, const B: usize> RankMap<K, V, B> {
     /// Checks every invariant, panicking at the first that fails: keys in
     /// order and within their separators, counts that match, every leaf at
     /// one depth, and every node but the root at least half full.
     #[doc(hidden)]
     pub fn check(&self) {
+        self.check_tree(true);
+    }
+
+    /// The same, skipping the keys unless `keyed`: a tree whose keys are
+    /// all `()` has them tie everywhere.
+    pub(crate) fn check_tree(&self, keyed: bool) {
         let mut depth = None;
-        let len = check::<K, V, B>(&self.root, None, None, 0, &mut depth, true);
+        let len = check::<K, V, B>(&self.root, keyed, None, None, 0, &mut depth, true);
         assert_eq!(len, self.len, "the map's length");
     }
 }
 
 fn check<K: Ord, V, const B: usize>(
     node: &Node<K, V>,
+    keyed: bool,
     low: Option<&K>,
     high: Option<&K>,
     depth: usize,
@@ -363,11 +460,11 @@ fn check<K: Ord, V, const B: usize>(
                 entries.len()
             );
             assert!(
-                entries.windows(2).all(|w| w[0].0 < w[1].0),
+                !keyed || entries.windows(2).all(|w| w[0].0 < w[1].0),
                 "leaf keys in order"
             );
             assert!(
-                entries.iter().all(|(k, _)| in_range(k)),
+                !keyed || entries.iter().all(|(k, _)| in_range(k)),
                 "leaf keys in range"
             );
             assert_eq!(
@@ -386,15 +483,15 @@ fn check<K: Ord, V, const B: usize>(
             assert_eq!(b.seps.len(), width - 1, "separators");
             assert_eq!(b.counts.len(), width, "counts");
             assert!(
-                b.seps.windows(2).all(|w| w[0] < w[1]),
+                !keyed || b.seps.windows(2).all(|w| w[0] < w[1]),
                 "separators in order"
             );
-            assert!(b.seps.iter().all(in_range), "separators in range");
+            assert!(!keyed || b.seps.iter().all(in_range), "separators in range");
             let mut total = 0;
             for (i, child) in b.children.iter().enumerate() {
                 let low = if i == 0 { low } else { Some(&b.seps[i - 1]) };
                 let high = b.seps.get(i).or(high);
-                let len = check::<K, V, B>(child, low, high, depth + 1, leaf_depth, false);
+                let len = check::<K, V, B>(child, keyed, low, high, depth + 1, leaf_depth, false);
                 assert_eq!(len, b.counts[i], "a child's count");
                 total += len;
             }

@@ -12,10 +12,12 @@
 //! lists, where edits are recorded rather than diffed, and a sorted view of
 //! a keyed collection, which is how a list view reads one. [`rank_map`]
 //! is a persistent ordered map that knows each key's position, which backs
-//! sorted views.
+//! sorted views, and [`rank_vec`] is the same tree without keys, which
+//! backs lists edited by position.
 //!
 //! Not API. It exists to find out whether the shape holds up.
 
 pub mod keyed;
 pub mod positional;
 pub mod rank_map;
+pub mod rank_vec;
