@@ -1,0 +1,17 @@
+[package]
+name = "portia-collections"
+description = "An experiment: incremental keyed and positional collections on top of Portia."
+publish = false
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+portia = { workspace = true }
+imbl = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
