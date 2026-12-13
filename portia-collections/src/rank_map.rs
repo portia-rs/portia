@@ -1,0 +1,398 @@
+//! A persistent ordered map that knows each key's position: the spike for
+//! backing sorted views, where every edit needs the index it lands at.
+//!
+//! It's a B+ tree. Entries live in the leaves; a branch keeps, for each
+//! child, a separator key and the number of entries under it, so a key's
+//! rank is the sum of the counts to its left on the way down. Nodes are
+//! behind `Arc`, so a clone is a pointer copy, and an edit copies only the
+//! nodes on its path (`Arc::make_mut`), leaving every other version as it
+//! was. `B` is the most entries a leaf holds and the most children a branch
+//! has; every node but the root holds at least `B / 2`.
+
+use std::fmt;
+use std::sync::Arc;
+
+/// A persistent ordered map with [`rank`](RankMap::rank) and
+/// [`select`](RankMap::select) in O(log n).
+pub struct RankMap<K, V, const B: usize = 32> {
+    root: Arc<Node<K, V>>,
+    len: usize,
+}
+
+#[derive(Clone)]
+enum Node<K, V> {
+    Leaf(Vec<(K, V)>),
+    Branch(Branch<K, V>),
+}
+
+#[derive(Clone)]
+struct Branch<K, V> {
+    /// `seps[i]` lies between `children[i]` and `children[i + 1]`: every key
+    /// under the first is below it, every key under the second at or above.
+    seps: Vec<K>,
+    children: Vec<Arc<Node<K, V>>>,
+    /// The number of entries under each child.
+    counts: Vec<usize>,
+}
+
+impl<K, V> Node<K, V> {
+    /// The entries under this node.
+    fn len(&self) -> usize {
+        match self {
+            Node::Leaf(entries) => entries.len(),
+            Node::Branch(b) => b.counts.iter().sum(),
+        }
+    }
+}
+
+impl<K: Ord, V> Branch<K, V> {
+    /// The child whose range holds `key`.
+    fn child(&self, key: &K) -> usize {
+        self.seps.partition_point(|sep| sep <= key)
+    }
+}
+
+impl<K, V, const B: usize> RankMap<K, V, B> {
+    pub fn new() -> Self {
+        const { assert!(B >= 4, "a node must hold at least four") };
+        RankMap {
+            root: Arc::new(Node::Leaf(Vec::new())),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether the two are the same version, not just equal.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.root, &other.root)
+    }
+
+    /// The entries in key order.
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        let mut iter = Iter {
+            stack: Vec::new(),
+            leaf: [].iter(),
+            remaining: self.len,
+        };
+        iter.descend(&self.root);
+        iter
+    }
+
+    /// The entry at `index` in key order.
+    pub fn select(&self, mut index: usize) -> Option<(&K, &V)> {
+        if index >= self.len {
+            return None;
+        }
+        let mut node = &*self.root;
+        loop {
+            match node {
+                Node::Branch(b) => {
+                    let mut i = 0;
+                    while index >= b.counts[i] {
+                        index -= b.counts[i];
+                        i += 1;
+                    }
+                    node = &b.children[i];
+                }
+                Node::Leaf(entries) => {
+                    let (k, v) = &entries[index];
+                    return Some((k, v));
+                }
+            }
+        }
+    }
+}
+
+impl<K: Ord, V, const B: usize> RankMap<K, V, B> {
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let mut node = &*self.root;
+        loop {
+            match node {
+                Node::Branch(b) => node = &b.children[b.child(key)],
+                Node::Leaf(entries) => {
+                    let i = entries.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
+                    return Some(&entries[i].1);
+                }
+            }
+        }
+    }
+
+    /// The index of `key` in key order, or, if it's absent, the index it
+    /// would be inserted at, as [`slice::binary_search`] answers.
+    pub fn rank(&self, key: &K) -> Result<usize, usize> {
+        let mut node = &*self.root;
+        let mut before = 0;
+        loop {
+            match node {
+                Node::Branch(b) => {
+                    let i = b.child(key);
+                    before += b.counts[..i].iter().sum::<usize>();
+                    node = &b.children[i];
+                }
+                Node::Leaf(entries) => {
+                    return match entries.binary_search_by(|(k, _)| k.cmp(key)) {
+                        Ok(i) => Ok(before + i),
+                        Err(i) => Err(before + i),
+                    };
+                }
+            }
+        }
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, const B: usize> RankMap<K, V, B> {
+    /// Inserts or replaces, returning the value replaced.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let root = Arc::make_mut(&mut self.root);
+        let (old, split) = insert::<K, V, B>(root, key, value);
+        if let Some((sep, right)) = split {
+            let left = std::mem::replace(root, Node::Leaf(Vec::new()));
+            let counts = vec![left.len(), right.len()];
+            *root = Node::Branch(Branch {
+                seps: vec![sep],
+                children: vec![Arc::new(left), Arc::new(right)],
+                counts,
+            });
+        }
+        if old.is_none() {
+            self.len += 1;
+        }
+        old
+    }
+}
+
+/// Inserts into the subtree, returning the value replaced and, if the node
+/// overflowed, the separator and the node split off to its right.
+type Inserted<K, V> = (Option<V>, Option<(K, Node<K, V>)>);
+
+fn insert<K: Ord + Clone, V: Clone, const B: usize>(
+    node: &mut Node<K, V>,
+    key: K,
+    value: V,
+) -> Inserted<K, V> {
+    match node {
+        Node::Leaf(entries) => match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(i) => (Some(std::mem::replace(&mut entries[i].1, value)), None),
+            Err(i) => {
+                entries.insert(i, (key, value));
+                if entries.len() <= B {
+                    return (None, None);
+                }
+                let right = entries.split_off(entries.len() / 2);
+                let sep = right[0].0.clone();
+                (None, Some((sep, Node::Leaf(right))))
+            }
+        },
+        Node::Branch(b) => {
+            let i = b.child(&key);
+            let (old, split) = insert::<K, V, B>(Arc::make_mut(&mut b.children[i]), key, value);
+            if old.is_none() {
+                b.counts[i] += 1;
+            }
+            let Some((sep, right)) = split else {
+                return (old, None);
+            };
+            let moved = right.len();
+            b.counts[i] -= moved;
+            b.seps.insert(i, sep);
+            b.children.insert(i + 1, Arc::new(right));
+            b.counts.insert(i + 1, moved);
+            if b.children.len() <= B {
+                return (old, None);
+            }
+            let mid = b.children.len() / 2;
+            let children = b.children.split_off(mid);
+            let counts = b.counts.split_off(mid);
+            let seps = b.seps.split_off(mid);
+            let up = b
+                .seps
+                .pop()
+                .expect("a branch has one separator fewer than children");
+            let right = Branch {
+                seps,
+                children,
+                counts,
+            };
+            (old, Some((up, Node::Branch(right))))
+        }
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, const B: usize> RankMap<K, V, B> {
+    /// Checks every invariant, panicking at the first that fails: keys in
+    /// order and within their separators, counts that match, every leaf at
+    /// one depth, and every node but the root at least half full.
+    #[doc(hidden)]
+    pub fn check(&self) {
+        let mut depth = None;
+        let len = check::<K, V, B>(&self.root, None, None, 0, &mut depth, true);
+        assert_eq!(len, self.len, "the map's length");
+    }
+}
+
+fn check<K: Ord, V, const B: usize>(
+    node: &Node<K, V>,
+    low: Option<&K>,
+    high: Option<&K>,
+    depth: usize,
+    leaf_depth: &mut Option<usize>,
+    root: bool,
+) -> usize {
+    let in_range = |k: &K| low.is_none_or(|low| low <= k) && high.is_none_or(|high| k < high);
+    match node {
+        Node::Leaf(entries) => {
+            assert!(
+                root || (B / 2..=B).contains(&entries.len()),
+                "a leaf of {}",
+                entries.len()
+            );
+            assert!(
+                entries.windows(2).all(|w| w[0].0 < w[1].0),
+                "leaf keys in order"
+            );
+            assert!(
+                entries.iter().all(|(k, _)| in_range(k)),
+                "leaf keys in range"
+            );
+            assert_eq!(
+                *leaf_depth.get_or_insert(depth),
+                depth,
+                "leaves at one depth"
+            );
+            entries.len()
+        }
+        Node::Branch(b) => {
+            let width = b.children.len();
+            assert!(
+                (if root { 2 } else { B / 2 }..=B).contains(&width),
+                "a branch of {width}"
+            );
+            assert_eq!(b.seps.len(), width - 1, "separators");
+            assert_eq!(b.counts.len(), width, "counts");
+            assert!(
+                b.seps.windows(2).all(|w| w[0] < w[1]),
+                "separators in order"
+            );
+            assert!(b.seps.iter().all(in_range), "separators in range");
+            let mut total = 0;
+            for (i, child) in b.children.iter().enumerate() {
+                let low = if i == 0 { low } else { Some(&b.seps[i - 1]) };
+                let high = b.seps.get(i).or(high);
+                let len = check::<K, V, B>(child, low, high, depth + 1, leaf_depth, false);
+                assert_eq!(len, b.counts[i], "a child's count");
+                total += len;
+            }
+            total
+        }
+    }
+}
+
+/// The entries of a [`RankMap`] in key order.
+pub struct Iter<'a, K, V> {
+    /// The children still to visit, one iterator per branch on the way down.
+    stack: Vec<std::slice::Iter<'a, Arc<Node<K, V>>>>,
+    leaf: std::slice::Iter<'a, (K, V)>,
+    remaining: usize,
+}
+
+impl<'a, K, V> Iter<'a, K, V> {
+    /// Goes down the leftmost path of `node` to its first leaf.
+    fn descend(&mut self, mut node: &'a Node<K, V>) {
+        loop {
+            match node {
+                Node::Leaf(entries) => {
+                    self.leaf = entries.iter();
+                    return;
+                }
+                Node::Branch(b) => {
+                    let mut children = b.children.iter();
+                    node = children.next().expect("a branch has children");
+                    self.stack.push(children);
+                }
+            }
+        }
+    }
+}
+
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((k, v)) = self.leaf.next() {
+                self.remaining -= 1;
+                return Some((k, v));
+            }
+            let next = loop {
+                match self.stack.last_mut()?.next() {
+                    Some(child) => break child,
+                    None => {
+                        self.stack.pop();
+                    }
+                }
+            };
+            self.descend(next);
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
+
+impl<'a, K, V, const B: usize> IntoIterator for &'a RankMap<K, V, B> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = Iter<'a, K, V>;
+
+    fn into_iter(self) -> Iter<'a, K, V> {
+        self.iter()
+    }
+}
+
+impl<K, V, const B: usize> Clone for RankMap<K, V, B> {
+    fn clone(&self) -> Self {
+        RankMap {
+            root: self.root.clone(),
+            len: self.len,
+        }
+    }
+}
+
+impl<K, V, const B: usize> Default for RankMap<K, V, B> {
+    fn default() -> Self {
+        RankMap::new()
+    }
+}
+
+impl<K: PartialEq, V: PartialEq, const B: usize> PartialEq for RankMap<K, V, B> {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other) || (self.len == other.len && self.iter().eq(other.iter()))
+    }
+}
+
+impl<K: Eq, V: Eq, const B: usize> Eq for RankMap<K, V, B> {}
+
+impl<K: fmt::Debug, V: fmt::Debug, const B: usize> fmt::Debug for RankMap<K, V, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, const B: usize> FromIterator<(K, V)> for RankMap<K, V, B> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        let mut map = RankMap::new();
+        for (k, v) in iter {
+            map.insert(k, v);
+        }
+        map
+    }
+}

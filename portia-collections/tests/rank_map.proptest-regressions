@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e9129609886de3f233b9b5dd087088686407fa258a643281190886a2f74f6aa1 # shrinks to ops = [Insert(0, 0), Insert(6, 0), Insert(1, 0), Insert(2, 0), Insert(3, 0), Insert(4, 0), Insert(7, 0)]
+cc 1e6bfaa8bf64612ae4e9415791cff41eb2bfdfaeccf2d17482d6b982692980f5 # shrinks to ops = [Insert(60, 0), Insert(0, 0), Insert(1, 0), Insert(112, 0), Insert(2, 0), Insert(3, 0), Insert(4, 0), Insert(5, 0), Insert(6, 0), Insert(7, 0), Insert(8, 0), Insert(9, 0), Insert(141, 0), Insert(10, 0), Insert(11, 0), Insert(12, 0), Insert(13, 0), Insert(201, 0), Insert(14, 0), Insert(15, 0), Insert(16, 0), Insert(17, 0), Insert(18, 0), Insert(83, 0), Insert(19, 0), Insert(20, 0), Insert(21, 0), Insert(22, 0), Insert(23, 0), Insert(24, 0), Insert(25, 0), Insert(26, 0), Insert(27, 0), Insert(28, 0), Insert(29, 0), Insert(30, 0), Insert(160, 0), Insert(61, 0), Insert(62, 0), Insert(31, 0), Insert(32, 0), Insert(33, 0), Insert(142, 0), Insert(34, 0), Insert(35, 0), Insert(36, 0), Insert(37, 0), Insert(38, 0), Insert(39, 0)]
+cc e3244223bcfa63bff459a9cfa0c5ddc80b4956ac48f51fb2a6cb3298ff2961bc # shrinks to ops = [Insert(240, 0), Insert(0, 0), Insert(1, 0), Insert(241, 0), Insert(242, 0), Insert(2, 0), Insert(3, 0), Insert(4, 0)]
