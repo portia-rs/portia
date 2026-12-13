@@ -2,7 +2,7 @@
 //! map at every instant, and a plain `Vec` that starts from the snapshot
 //! and applies the edits, the way a list view would, equals the rows after
 //! each transaction. The `Vec` applies the edits with its own code, so a
-//! wrong index fails here even if the recorder agrees with itself.
+//! wrong index fails here even if the rank map agrees with itself.
 
 mod support;
 
@@ -14,6 +14,7 @@ use portia::Leaf;
 use portia::prelude::*;
 use portia_collections::keyed::{Map, filter};
 use portia_collections::positional::{Edit, Heard, List, Row, listen_list, sorted_by};
+use portia_collections::rank_map::RankMap;
 use proptest::prelude::*;
 use support::{Key, Op, Val, recorder, source};
 
@@ -39,6 +40,13 @@ fn sorted_from_scratch(map: &OrdMap<Key, Val>) -> Vec<SortedRow> {
     rows
 }
 
+/// The rows of a sorted list, in order.
+fn rows_of(rows: &RankMap<(u8, Key), Val>) -> Vec<SortedRow> {
+    rows.iter()
+        .map(|(&(sort, key), &value)| Row { sort, key, value })
+        .collect()
+}
+
 /// The list view's side: its own rows, edited by index.
 fn apply(rows: &mut Vec<SortedRow>, edits: &[Edit<SortedRow>]) {
     for edit in edits {
@@ -57,11 +65,11 @@ fn apply(rows: &mut Vec<SortedRow>, edits: &[Edit<SortedRow>]) {
 }
 
 /// A list view's model of `list`, kept by `listen_list`.
-fn view(rt: &mut Runtime, list: List<SortedRow>) -> Rc<RefCell<Vec<SortedRow>>> {
+fn view(rt: &mut Runtime, list: List<u8, Key, Val>) -> Rc<RefCell<Vec<SortedRow>>> {
     let model = Rc::new(RefCell::new(Vec::new()));
     let rows = model.clone();
     listen_list(rt, list, move |heard| match heard {
-        Heard::Snapshot(snapshot) => *rows.borrow_mut() = snapshot.iter().cloned().collect(),
+        Heard::Snapshot(snapshot) => *rows.borrow_mut() = rows_of(snapshot),
         Heard::Edits(edits) => apply(&mut rows.borrow_mut(), edits),
     })
     .keep();
@@ -87,7 +95,7 @@ proptest! {
         let even_view = view(&mut rt, even);
         let check = |rt: &Runtime| -> Result<(), TestCaseError> {
             for (list, input, model) in [(all, source, &all_view), (even, kept, &even_view)] {
-                let rows: Vec<SortedRow> = rt.sample(list.rows).iter().cloned().collect();
+                let rows = rows_of(&rt.sample(list.rows).0);
                 prop_assert_eq!(&rows, &sorted_from_scratch(&rt.sample(input).0));
                 prop_assert_eq!(&rows, &*model.borrow());
             }
@@ -208,5 +216,8 @@ fn the_sort_key_runs_per_changed_key_not_per_row() {
     assert_eq!(calls.get(), 2 + 2 + 1 + 1);
     let rows = &rt.sample(list.rows).0;
     assert_eq!(rows.len(), 10_000);
-    assert_eq!(rows.back().map(|r| r.key), Some(3));
+    assert_eq!(
+        rows.select(rows.len() - 1).map(|((_, key), _)| *key),
+        Some(3)
+    );
 }

@@ -11,8 +11,8 @@
 //! the operators, and the listener I/O code uses. [`positional`] has
 //! lists, where edits are recorded rather than diffed, and a sorted view of
 //! a keyed collection, which is how a list view reads one. [`rank_map`]
-//! is a spike of a persistent ordered map that knows each key's position,
-//! to back sorted views.
+//! is a persistent ordered map that knows each key's position, which backs
+//! sorted views.
 //!
 //! Not API. It exists to find out whether the shape holds up.
 
