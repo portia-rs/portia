@@ -101,10 +101,11 @@ fn ui(input: (Ui, u64)) -> Ui {
     black_box(shape)
 }
 
-// The gate's limit is on this group alone. The shapes are whole
-// workloads, where an inlining change moves a count by under 0.2%; the
-// build benchmarks' counts move by up to 12% when a function gains a second
-// caller, so they are reported without a limit (see `build_benches`).
+// The gate's limit is on this group and the collection group. The shapes
+// are whole workloads, where an inlining change moves a count by under
+// 0.2%; the build benchmarks' counts move by up to 12% when a function
+// gains a second caller, so they are reported without a limit (see
+// `build_benches`).
 library_benchmark_group!(
     name = shapes;
     config = LibraryBenchmarkConfig::default()

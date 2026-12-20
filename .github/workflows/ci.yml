@@ -156,8 +156,9 @@ jobs:
           else
             echo "The base commit has no portia-bench crate, so this run only records the head."
           fi
-      # Only the shapes have a limit, so only a shape's regression fails
-      # this step; the build benchmarks' counts are in its log, unlimited.
+      # Only the shapes and the collection group have a limit, so only their
+      # regressions fail this step; the build benchmarks' counts are in its
+      # log, unlimited.
       - name: Measure the head commit and compare
         run: |
           git checkout --quiet ${{ github.event.pull_request.head.sha }}

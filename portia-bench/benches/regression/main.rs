@@ -2,10 +2,11 @@
 //!
 //! CI runs this twice in one job, first on the base commit and then on the
 //! head commit, so the second run is compared against the first. Only the
-//! shapes have a limit: a shape that regresses beyond it fails the run, and
-//! the pull request, after every benchmark has been compared. The build
-//! groups are reported without one, since their counts move with inlining
-//! choices elsewhere in the program; `build_benches` says how to read them.
+//! shapes and the collection group have a limit: a benchmark in either that
+//! regresses beyond it fails the run, and the pull request, after every
+//! benchmark has been compared. The build groups are reported without one,
+//! since their counts move with inlining choices elsewhere in the program;
+//! `build_benches` says how to read them.
 
 /// A benchmark of one entry in one setting, named for its entrypoint: at
 /// `both` sizes, or on a fresh runtime only (`empty`).
@@ -96,6 +97,7 @@ macro_rules! with_entries {
 mod build_benches;
 mod build_portable_benches;
 mod build_threaded_benches;
+mod collection_benches;
 mod shapes_benches;
 mod tx_build_benches;
 mod tx_build_portable_benches;
@@ -106,6 +108,7 @@ use gungraun::main;
 use build_benches::build;
 use build_portable_benches::build_portable;
 use build_threaded_benches::build_threaded;
+use collection_benches::collection;
 use shapes_benches::shapes;
 use tx_build_benches::tx_build;
 use tx_build_portable_benches::tx_build_portable;
@@ -113,6 +116,7 @@ use tx_build_threaded_benches::tx_build_threaded;
 
 main!(
     library_benchmark_groups = shapes,
+    collection,
     build,
     build_threaded,
     build_portable,
