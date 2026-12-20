@@ -206,10 +206,14 @@ impl Frame {
     }
 
     pub fn checksum(&self) -> u64 {
-        self.outs
-            .iter()
-            .fold(0u64, |acc, c| acc.wrapping_add(*self.graph.sample(*c)))
+        sum_of(&self.graph, &self.outs)
     }
+}
+
+/// The sum of `outs`' values, wrapping.
+fn sum_of(graph: &Runtime, outs: &[Cell<u64>]) -> u64 {
+    outs.iter()
+        .fold(0u64, |acc, c| acc.wrapping_add(*graph.sample(*c)))
 }
 
 impl Default for Frame {
@@ -361,6 +365,11 @@ pub enum Beside {
     /// them, and the automatic policy waits for allocation to catch up
     /// with them before it collects.
     Frame,
+    /// The frame shape's nodes, and every tick sends each of its inputs in
+    /// the tick's transaction, as [`Frame::frame`] does: ten thousand old
+    /// nodes fire on every tick. Prototype: the generational policy's
+    /// remembered set at its largest.
+    TickingFrame,
 }
 
 /// The UI shape: a screen that a switch replaces, and collection frees
@@ -376,13 +385,25 @@ pub struct Ui {
     pub show: Input<u64>,
     pub ticks: Input<u64>,
     pub current: Cell<u64>,
+    /// The frame's inputs, which every tick sends: empty unless beside a
+    /// ticking frame.
+    pub frame_inputs: Vec<Input<u64>>,
+    /// The frame's outputs: empty beside nothing.
+    pub frame_outs: Vec<Cell<u64>>,
 }
 
 impl Ui {
     pub fn new(beside: Beside) -> Self {
-        let mut graph = match beside {
-            Beside::Nothing => Runtime::local(),
-            Beside::Frame => Frame::new().graph,
+        let (mut graph, frame_inputs, frame_outs) = match beside {
+            Beside::Nothing => (Runtime::local(), Vec::new(), Vec::new()),
+            Beside::Frame => {
+                let frame = Frame::new();
+                (frame.graph, Vec::new(), frame.outs)
+            }
+            Beside::TickingFrame => {
+                let frame = Frame::new();
+                (frame.graph, frame.inputs, frame.outs)
+            }
         };
         let (show, ticks, current) = graph.build(|b| {
             let (ticks, ticks_in) = b.input::<u64>();
@@ -399,6 +420,8 @@ impl Ui {
             show,
             ticks,
             current,
+            frame_inputs,
+            frame_outs,
         }
     }
 
@@ -410,14 +433,31 @@ impl Ui {
     }
 
     /// One tick: a transaction that steps every hold of the current
-    /// screen, and of every replaced screen not yet collected.
+    /// screen, and of every replaced screen not yet collected. Beside a
+    /// ticking frame, the same transaction is the frame's `frame(t)`.
     #[inline]
     pub fn tick(&mut self, t: u64) {
-        self.graph.send(self.ticks, t);
+        if self.frame_inputs.is_empty() {
+            self.graph.send(self.ticks, t);
+            return;
+        }
+        let (ticks, inputs) = (self.ticks, &self.frame_inputs);
+        self.graph.transaction(|tx| {
+            tx.send(ticks, t);
+            for (i, input) in inputs.iter().enumerate() {
+                tx.send(*input, t + i as u64);
+            }
+        });
     }
 
     pub fn value(&self) -> u64 {
         *self.graph.sample(self.current)
+    }
+
+    /// The frame's checksum, as [`Frame::checksum`]: zero beside nothing,
+    /// and beside a quiet frame.
+    pub fn frame_checksum(&self) -> u64 {
+        sum_of(&self.graph, &self.frame_outs)
     }
 }
 
@@ -542,9 +582,11 @@ mod tests {
         assert_eq!(fan_out.sum(), LISTENERS as u64 * (0..500).sum::<u64>());
     }
 
+    const BESIDE: [Beside; 3] = [Beside::Nothing, Beside::Frame, Beside::TickingFrame];
+
     #[test]
     fn the_ui_shape_agrees_with_its_baseline() {
-        for beside in [Beside::Nothing, Beside::Frame] {
+        for beside in BESIDE {
             let mut ui = Ui::new(beside);
             let mut base = UiBaseline::new();
             ui.tick(1);
@@ -569,7 +611,7 @@ mod tests {
     /// after any number of screen changes leaves the graph that size.
     #[test]
     fn the_ui_shape_keeps_only_its_current_screen() {
-        for beside in [Beside::Nothing, Beside::Frame] {
+        for beside in BESIDE {
             let mut ui = Ui::new(beside);
             ui.graph
                 .set_collection_policy(portia::CollectionPolicy::Manual);
@@ -598,7 +640,7 @@ mod tests {
     /// collection at all.
     #[test]
     fn the_automatic_policy_collects_the_ui_shapes_screens() {
-        for beside in [Beside::Nothing, Beside::Frame] {
+        for beside in BESIDE {
             let mut ui = Ui::new(beside);
             ui.show(0);
             let one_screen = ui.graph.live_nodes();
@@ -612,5 +654,32 @@ mod tests {
                 "{most} live at most, against {one_screen} with one screen, beside {beside:?}"
             );
         }
+    }
+
+    /// Beside a ticking frame, every tick is one of the frame shape's
+    /// frames too, so the frame's checksum follows the frame baseline's;
+    /// beside a quiet one it stays zero. Without this, a frame that
+    /// stopped firing would leave the ticking variant measuring a quiet
+    /// frame.
+    #[test]
+    fn a_ticking_frame_fires_with_every_tick() {
+        let mut ticking = Ui::new(Beside::TickingFrame);
+        let mut quiet = Ui::new(Beside::Frame);
+        let mut base = FrameBaseline::new();
+        let mut t = 0;
+        for x in 0..5 {
+            ticking.show(x);
+            quiet.show(x);
+            for _ in 0..2 {
+                t += 1;
+                ticking.tick(t);
+                quiet.tick(t);
+                base.frame(t);
+                assert_eq!(ticking.frame_checksum(), base.checksum(), "tick {t}");
+                assert_eq!(ticking.value(), quiet.value(), "tick {t}");
+            }
+        }
+        assert_ne!(base.checksum(), 0);
+        assert_eq!(quiet.frame_checksum(), 0);
     }
 }

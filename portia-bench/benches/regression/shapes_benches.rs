@@ -93,8 +93,9 @@ fn ui_setup_with(beside: Beside, ticks: u64, policy: CollectionPolicy) -> (Ui, u
 // build excluded, starting just after a collection. On a fresh runtime a
 // collection comes every other screen; beside the frame shape, about
 // every hundred, so one lands near the middle of the run and the dead
-// screens before it run on every tick. The shape is returned so that
-// freeing it isn't measured.
+// screens before it run on every tick. Beside a ticking frame, each tick is
+// also one of the frame shape's frames, about 3.1M instructions of it. The
+// shape is returned so that freeing it isn't measured.
 #[library_benchmark]
 #[bench::fresh(args = (Beside::Nothing, 1), setup = ui_setup)]
 #[bench::fresh_ten_ticks(args = (Beside::Nothing, 10), setup = ui_setup)]
@@ -102,6 +103,11 @@ fn ui_setup_with(beside: Beside, ticks: u64, policy: CollectionPolicy) -> (Ui, u
 #[bench::fresh_generational(args = (Beside::Nothing, 1), setup = ui_setup_generational)]
 #[bench::fresh_ten_ticks_generational(args = (Beside::Nothing, 10), setup = ui_setup_generational)]
 #[bench::beside_frame_generational(args = (Beside::Frame, 1), setup = ui_setup_generational)]
+#[bench::beside_ticking_frame(args = (Beside::TickingFrame, 1), setup = ui_setup)]
+#[bench::beside_ticking_frame_generational(
+    args = (Beside::TickingFrame, 1),
+    setup = ui_setup_generational
+)]
 fn ui(input: (Ui, u64)) -> Ui {
     let (mut shape, ticks) = input;
     let mut t = 0;
