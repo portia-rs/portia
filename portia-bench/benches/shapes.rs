@@ -8,6 +8,7 @@ use std::hint::black_box;
 use criterion::{
     BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
+use portia_bench::aged::{self, Ager};
 use portia_bench::growth::{self, BOUNDARIES, Case};
 use portia_bench::{
     Beside, FanOut, FanOutBaseline, Frame, FrameBaseline, Shallow, ShallowBaseline, Ui, UiBaseline,
@@ -209,6 +210,37 @@ fn arena_growth(c: &mut Criterion) {
     group.finish();
 }
 
+/// Information, not held to the bar: frames of the frame shape with
+/// [`aged::INPUTS`] inputs, built into a fresh arena next to its ballast,
+/// into the holes of an aged one, and at the end of an aged one whose holes
+/// were filled first. Read `aged` and `filled` as ratios to `fresh`; see
+/// [`portia_bench::aged`].
+///
+/// Each case is prepared once, at its first sample, which ages an arena of
+/// about 430,000 slots, and kept for the samples after it. The gap is cache
+/// misses, so like `growth` it wants an idle machine.
+fn arena_aged(c: &mut Criterion) {
+    let mut group = c.benchmark_group("aged");
+    group.sample_size(30);
+    for (name, case) in aged::Case::ALL {
+        // Prepared at the first sample, so a filter that skips the case
+        // skips aging its arena too.
+        let mut prepared = None;
+        let mut k = 0u64;
+        group.bench_function(name, |b| {
+            let p = prepared.get_or_insert_with(|| aged::prepare(case, &Ager::BENCH, aged::INPUTS));
+            b.iter(|| {
+                k += 1;
+                p.frame.frame(black_box(k));
+            })
+        });
+        if let Some(p) = prepared {
+            black_box(p.frame.checksum());
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     the_payload,
@@ -217,6 +249,7 @@ criterion_group!(
     frame_batch,
     fan_out,
     ui,
-    arena_growth
+    arena_growth,
+    arena_aged
 );
 criterion_main!(benches);

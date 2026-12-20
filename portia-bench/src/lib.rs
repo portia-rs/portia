@@ -11,7 +11,11 @@
 //! calls, into a graph of a given size. [`growth`] holds what the `shapes`
 //! bench's `growth` group measures: a build that crosses one of the
 //! arena's doublings, next to one that doesn't and one that reserved.
+//! [`aged`] holds what its `aged` group measures: the frame shape built
+//! into an arena that has been through collections, next to the same
+//! shape built contiguously.
 
+pub mod aged;
 pub mod build;
 pub mod growth;
 
