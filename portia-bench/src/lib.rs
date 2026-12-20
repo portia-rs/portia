@@ -123,7 +123,12 @@ impl Frame {
 
     /// The frame shape with `n` inputs in place of [`FRAME_INPUTS`].
     pub fn with_inputs(n: usize) -> Self {
-        let mut graph = Runtime::local();
+        Self::build_into(Runtime::local(), n)
+    }
+
+    /// The frame shape with `n` inputs, built into `graph`: into the slots
+    /// its collections freed, if it has any, as a new node always is.
+    pub fn build_into(mut graph: Runtime, n: usize) -> Self {
         let (inputs, outs) = graph.build(|b| {
             let (open, _open_in) = b.input_cell(true);
             let mut inputs = Vec::with_capacity(n);

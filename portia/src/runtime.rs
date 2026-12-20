@@ -1183,6 +1183,30 @@ impl<M: Mode> Runtime<M> {
         self.build.s.created.capacity()
     }
 
+    /// Not API: the slots in the arena, live, freed and retired, node 0
+    /// included. For portia-bench's tests of where an aged arena puts a
+    /// graph.
+    #[cfg(feature = "bench-internals")]
+    #[doc(hidden)]
+    pub fn arena_len(&self) -> usize {
+        self.build.store.hot.len()
+    }
+
+    /// Not API: the slots collection freed, which new nodes take before
+    /// the arena grows.
+    #[cfg(feature = "bench-internals")]
+    #[doc(hidden)]
+    pub fn free_slots(&self) -> usize {
+        self.build.store.free.len()
+    }
+
+    /// Not API: the arena slot a token's node is in.
+    #[cfg(feature = "bench-internals")]
+    #[doc(hidden)]
+    pub fn slot_of(&self, token: &impl crate::TokenRef) -> usize {
+        crate::token::sealed::Sealed::token(token).index as usize
+    }
+
     /// With `true`, collects after every unit, whatever the policy, so that
     /// a closure capture that should have been declared with
     /// [`depends`](crate::Builder::depends), or a token that left a transaction
