@@ -3,8 +3,9 @@
 //! Each shape is a graph plus a driver, next to a hand-written imperative
 //! baseline doing the same work. The bar is a factor of three against the
 //! baseline on realistic per-node payloads of 50 to 100 nanoseconds; the
-//! trivial-payload numbers are reported as information. The UI shape needs
-//! switches and lands with them.
+//! trivial-payload numbers are reported as information. The UI shape is the
+//! one that collects: its screens are built at transaction time and thrown
+//! away, so collection's cost is part of what it measures.
 //!
 //! [`build`] holds what the build benchmarks measure: one entrypoint's
 //! calls, into a graph of a given size. [`growth`] holds what the `shapes`
@@ -18,7 +19,7 @@ use std::cell::Cell as StdCell;
 use std::hint::black_box;
 use std::rc::Rc;
 
-use portia::{Builder, Cell, Input, Listener, Runtime, Shared, Source};
+use portia::{BuildContext, Builder, Cell, Input, Listener, Local, Runtime, Shared, Source};
 
 /// Rounds of [`payload`]: about 55 ns of the user's own work on the machine
 /// the stage 1 bar was measured on.
@@ -339,6 +340,136 @@ impl Default for FanOutBaseline {
     }
 }
 
+/// Nodes in each screen of the UI shape.
+pub const SCREEN_NODES: usize = 100;
+
+/// What the UI shape's graph is built beside.
+#[derive(Clone, Copy, Debug)]
+pub enum Beside {
+    /// Nothing: a fresh runtime.
+    Nothing,
+    /// The frame shape's 10,002 nodes, live and quiet. Collection walks
+    /// them, and the automatic policy waits for allocation to catch up
+    /// with them before it collects.
+    Frame,
+}
+
+/// The UI shape: a screen that a switch replaces, and collection frees
+/// (portia-rs/portia#25). Each `show` event constructs a new screen of
+/// [`SCREEN_NODES`] holds driven by `ticks`, and a hold of the screens,
+/// switched, keeps the latest one alive. The screen it replaces is
+/// garbage, but until a collection frees it, it is still one of `ticks`'
+/// dependents, so every tick runs it too. Collection runs under the
+/// automatic policy, so how long dead screens run, and what freeing them
+/// costs, are both part of what the shape measures.
+pub struct Ui {
+    pub graph: Runtime,
+    pub show: Input<u64>,
+    pub ticks: Input<u64>,
+    pub current: Cell<u64>,
+}
+
+impl Ui {
+    pub fn new(beside: Beside) -> Self {
+        let mut graph = match beside {
+            Beside::Nothing => Runtime::local(),
+            Beside::Frame => Frame::new().graph,
+        };
+        let (show, ticks, current) = graph.build(|b| {
+            let (ticks, ticks_in) = b.input::<u64>();
+            let ticks = ticks.share(b);
+            let (show, show_in) = b.input::<u64>();
+            let screens = show.construct(b, move |b, x: u64| screen(b, ticks, x));
+            b.depends(&screens, &[&ticks]);
+            let blank = b.constant(0u64);
+            let current = screens.hold(b, blank).switch_cell(b);
+            (show_in, ticks_in, current)
+        });
+        Ui {
+            graph,
+            show,
+            ticks,
+            current,
+        }
+    }
+
+    /// One screen change: a transaction that builds a new screen and
+    /// leaves the old one for collection.
+    #[inline]
+    pub fn show(&mut self, x: u64) {
+        self.graph.send(self.show, x);
+    }
+
+    /// One tick: a transaction that steps every hold of the current
+    /// screen, and of every replaced screen not yet collected.
+    #[inline]
+    pub fn tick(&mut self, t: u64) {
+        self.graph.send(self.ticks, t);
+    }
+
+    pub fn value(&self) -> u64 {
+        *self.graph.sample(self.current)
+    }
+}
+
+/// One screen, shown with `x`: a hold of `ticks` offset by `x`, then
+/// holds that each snapshot the one before, [`SCREEN_NODES`] in all.
+fn screen(b: &mut BuildContext<Local>, ticks: Shared<u64>, x: u64) -> Cell<u64> {
+    let mut held = ticks.map(move |t| t.wrapping_add(x)).hold(b, x);
+    for _ in 1..SCREEN_NODES {
+        held = ticks.snapshot(held, |t, before| t ^ *before).hold(b, 0u64);
+    }
+    held
+}
+
+/// The UI baseline: a screen's holds as a `Vec`, a new one for each
+/// screen, stepped in the same order a transaction would. Empty until the
+/// first screen, when the shape shows its blank constant.
+pub struct UiBaseline {
+    /// What the current screen was shown with.
+    pub shown: u64,
+    pub screen: Vec<u64>,
+}
+
+impl UiBaseline {
+    pub fn new() -> Self {
+        UiBaseline {
+            shown: 0,
+            screen: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn show(&mut self, x: u64) {
+        let mut screen = vec![0; SCREEN_NODES];
+        screen[0] = x;
+        self.shown = x;
+        self.screen = screen;
+    }
+
+    /// Each hold takes the tick against the value the hold before it had
+    /// before the tick, so the holds step from the last to the first.
+    #[inline]
+    pub fn tick(&mut self, t: u64) {
+        for i in (1..self.screen.len()).rev() {
+            self.screen[i] = t ^ self.screen[i - 1];
+        }
+        if let Some(first) = self.screen.first_mut() {
+            *first = t.wrapping_add(self.shown);
+        }
+    }
+
+    pub fn value(&self) -> u64 {
+        self.screen.last().copied().unwrap_or(0)
+    }
+}
+
+impl Default for UiBaseline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +531,77 @@ mod tests {
         }
         assert_eq!(fan_out.sum(), base.sum());
         assert_eq!(fan_out.sum(), LISTENERS as u64 * (0..500).sum::<u64>());
+    }
+
+    #[test]
+    fn the_ui_shape_agrees_with_its_baseline() {
+        for beside in [Beside::Nothing, Beside::Frame] {
+            let mut ui = Ui::new(beside);
+            let mut base = UiBaseline::new();
+            ui.tick(1);
+            base.tick(1);
+            assert_eq!(ui.value(), base.value(), "a tick before any screen");
+            let mut t = 1;
+            for x in 0..30 {
+                ui.show(x);
+                base.show(x);
+                assert_eq!(ui.value(), base.value(), "show {x} beside {beside:?}");
+                for _ in 0..x % 4 {
+                    t += 1;
+                    ui.tick(t);
+                    base.tick(t);
+                    assert_eq!(ui.value(), base.value(), "tick {t} beside {beside:?}");
+                }
+            }
+        }
+    }
+
+    /// A replaced screen is garbage: once one screen is up, a collection
+    /// after any number of screen changes leaves the graph that size.
+    #[test]
+    fn the_ui_shape_keeps_only_its_current_screen() {
+        for beside in [Beside::Nothing, Beside::Frame] {
+            let mut ui = Ui::new(beside);
+            ui.graph
+                .set_collection_policy(portia::CollectionPolicy::Manual);
+            ui.show(0);
+            ui.graph.collect_garbage();
+            let one_screen = ui.graph.live_nodes();
+            for x in 1..=10 {
+                ui.show(x);
+                ui.tick(x);
+            }
+            assert_eq!(
+                ui.graph.live_nodes(),
+                one_screen + 10 * SCREEN_NODES,
+                "nothing is collected under the manual policy, beside {beside:?}"
+            );
+            ui.graph.collect_garbage();
+            assert_eq!(ui.graph.live_nodes(), one_screen, "beside {beside:?}");
+        }
+    }
+
+    /// Under the automatic policy, collection runs while the shape runs: a
+    /// thousand screen changes make a hundred thousand nodes, and the live
+    /// count stays within a small multiple of one screen's graph. Without
+    /// this, a change that made screens leak, or the policy stop
+    /// collecting, would leave the shape's benchmarks measuring no
+    /// collection at all.
+    #[test]
+    fn the_automatic_policy_collects_the_ui_shapes_screens() {
+        for beside in [Beside::Nothing, Beside::Frame] {
+            let mut ui = Ui::new(beside);
+            ui.show(0);
+            let one_screen = ui.graph.live_nodes();
+            let mut most = 0;
+            for x in 1..1000 {
+                ui.show(x);
+                most = most.max(ui.graph.live_nodes());
+            }
+            assert!(
+                most < 3 * one_screen,
+                "{most} live at most, against {one_screen} with one screen, beside {beside:?}"
+            );
+        }
     }
 }
