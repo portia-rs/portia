@@ -14,6 +14,9 @@ publish = false
 # benchmark's build doesn't grow the arena it measures in.
 portia = { workspace = true, features = ["bench-internals"] }
 
+[features]
+gc-probe = ["portia/gc-probe", "portia/statistics"]
+
 [dev-dependencies]
 criterion.workspace = true
 gungraun.workspace = true
@@ -22,6 +25,11 @@ gungraun.workspace = true
 [[bench]]
 name = "shapes"
 harness = false
+
+# Scratch GC probe, not for merging: cargo run --release -p portia-bench --features gc-probe --example gc_probe [w0 .. w5]
+[[example]]
+name = "gc_probe"
+required-features = ["gc-probe"]
 
 # Instruction counts, run in CI: the regression gate.
 [[bench]]

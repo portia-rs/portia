@@ -1214,6 +1214,18 @@ impl<M: Mode> Runtime<M> {
         self.build.store.live
     }
 
+    /// Probe: slots in the arena, live or not.
+    #[cfg(feature = "gc-probe")]
+    pub fn probe_slots(&self) -> usize {
+        self.build.store.hot.len()
+    }
+
+    /// Probe: the free list's length.
+    #[cfg(feature = "gc-probe")]
+    pub fn probe_free(&self) -> usize {
+        self.build.store.free.len()
+    }
+
     /// RFD 1's order shuffle: with a seed, each transaction evaluates
     /// independent nodes and dispatches listeners in an order drawn from
     /// the seed, so a test can show that nothing depends on either. `None`,

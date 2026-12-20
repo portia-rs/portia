@@ -33,6 +33,8 @@ smoke = []
 # Not API: `Runtime::arena_capacity`, for portia-bench's tests that check a
 # benchmark's build doesn't grow the arena it measures in.
 bench-internals = []
+# Local probe only: per-collection timings and arena occupancy.
+gc-probe = ["std"]
 
 [dependencies]
 portia-derive = { workspace = true, optional = true }

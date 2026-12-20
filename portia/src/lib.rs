@@ -292,6 +292,8 @@ mod capabilities;
 mod cell;
 mod engine;
 mod error;
+#[cfg(feature = "gc-probe")]
+pub mod gc_probe;
 mod guard;
 mod io;
 mod lift;

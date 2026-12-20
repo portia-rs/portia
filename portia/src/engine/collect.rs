@@ -75,7 +75,15 @@ impl<M: Mode> BuildContext<M> {
         // The poison: set while user code can run in a `Drop`.
         self.in_tx = true;
         let before = self.store.live;
+        #[cfg(feature = "gc-probe")]
+        let (t0, slots, free_before) = (
+            std::time::Instant::now(),
+            self.store.hot.len(),
+            self.store.free.len(),
+        );
         self.clear_slots();
+        #[cfg(feature = "gc-probe")]
+        let t1 = std::time::Instant::now();
         self.s.visit_epoch += 1;
         let epoch = self.s.visit_epoch;
         let mut gray = mem::take(&mut self.s.gray);
@@ -101,10 +109,28 @@ impl<M: Mode> BuildContext<M> {
         self.shade_listened(&mut gray, epoch);
         self.mark_reach(&mut gray, epoch);
         self.s.gray = gray;
+        #[cfg(feature = "gc-probe")]
+        let t2 = std::time::Instant::now();
         self.sweep(epoch);
+        #[cfg(feature = "gc-probe")]
+        let t3 = std::time::Instant::now();
         let freed = before - self.store.live;
         if freed > 0 {
             self.prune();
+        }
+        #[cfg(feature = "gc-probe")]
+        {
+            let t4 = std::time::Instant::now();
+            crate::gc_probe::record(crate::gc_probe::Collection {
+                slots,
+                live_before: before,
+                freed,
+                free_before,
+                clear_ns: (t1 - t0).as_nanos() as u64,
+                mark_ns: (t2 - t1).as_nanos() as u64,
+                sweep_ns: (t3 - t2).as_nanos() as u64,
+                prune_ns: (t4 - t3).as_nanos() as u64,
+            });
         }
         self.in_tx = false;
         freed
