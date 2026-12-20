@@ -10,7 +10,8 @@ use criterion::{
 };
 use portia_bench::growth::{self, BOUNDARIES, Case};
 use portia_bench::{
-    FanOut, FanOutBaseline, Frame, FrameBaseline, Shallow, ShallowBaseline, payload,
+    Beside, FanOut, FanOutBaseline, Frame, FrameBaseline, Shallow, ShallowBaseline, Ui, UiBaseline,
+    payload,
 };
 
 fn the_payload(c: &mut Criterion) {
@@ -142,6 +143,39 @@ fn fan_out(c: &mut Criterion) {
     group.finish();
 }
 
+/// Information, not held to the bar: the UI shape, one screen change and
+/// one tick an iteration, under the automatic policy, so each collection's
+/// cost, and the dead screens' ticks before it, are spread over the
+/// iterations between collections. Beside the frame shape there are about
+/// a hundred of those, so a sample needs many more iterations than that to
+/// be steady.
+fn ui(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ui");
+    for (name, beside) in [("fresh", Beside::Nothing), ("beside_frame", Beside::Frame)] {
+        group.bench_function(BenchmarkId::new("portia", name), |b| {
+            let mut shape = Ui::new(beside);
+            let mut k = 0u64;
+            b.iter(|| {
+                k += 1;
+                shape.show(black_box(k));
+                shape.tick(black_box(k));
+            });
+            black_box(shape.value());
+        });
+    }
+    group.bench_function("baseline", |b| {
+        let mut base = UiBaseline::new();
+        let mut k = 0u64;
+        b.iter(|| {
+            k += 1;
+            base.show(black_box(k));
+            base.tick(black_box(k));
+        });
+        black_box(base.value());
+    });
+    group.finish();
+}
+
 /// Information, not held to the bar: a build of a hundred holds into an
 /// arena a quarter below a capacity boundary (`baseline`), just below it so
 /// the build crosses (`crossing`), and just below it with the hundred
@@ -182,6 +216,7 @@ criterion_group!(
     frame,
     frame_batch,
     fan_out,
+    ui,
     arena_growth
 );
 criterion_main!(benches);

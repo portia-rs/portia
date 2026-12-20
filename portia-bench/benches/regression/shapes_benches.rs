@@ -6,7 +6,7 @@ use gungraun::{
 };
 use std::hint::black_box;
 
-use portia_bench::{FanOut, Frame, Shallow};
+use portia_bench::{Beside, FanOut, Frame, Shallow, Ui};
 
 // A thousand transactions of the shallow shape, build included.
 #[library_benchmark]
@@ -57,6 +57,50 @@ fn fan_out() -> u64 {
     black_box(shape.sum())
 }
 
+/// Screen changes in one measured run of the UI shape.
+const UI_SCREENS: u64 = 150;
+
+/// The UI shape beside `beside`, driven until a collection has just run,
+/// so the measured run starts at the same point in the automatic policy's
+/// cycle whatever its length. A collection after a screen change frees at
+/// least two screens, the one before and the blank or an older screen, so
+/// the live count falls; one that only adds a screen never does.
+fn ui_setup(beside: Beside, ticks: u64) -> (Ui, u64) {
+    let mut shape = Ui::new(beside);
+    let mut x = 0;
+    loop {
+        let before = shape.graph.live_nodes();
+        shape.show(x);
+        x += 1;
+        if shape.graph.live_nodes() < before {
+            return (shape, ticks);
+        }
+    }
+}
+
+// 150 screen changes of the UI shape, each followed by `ticks` ticks,
+// build excluded, starting just after a collection. On a fresh runtime a
+// collection comes every other screen; beside the frame shape, about
+// every hundred, so one lands near the middle of the run and the dead
+// screens before it run on every tick. The shape is returned so that
+// freeing it isn't measured.
+#[library_benchmark]
+#[bench::fresh(args = (Beside::Nothing, 1), setup = ui_setup)]
+#[bench::fresh_ten_ticks(args = (Beside::Nothing, 10), setup = ui_setup)]
+#[bench::beside_frame(args = (Beside::Frame, 1), setup = ui_setup)]
+fn ui(input: (Ui, u64)) -> Ui {
+    let (mut shape, ticks) = input;
+    let mut t = 0;
+    for x in 0..UI_SCREENS {
+        shape.show(black_box(x));
+        for _ in 0..ticks {
+            t += 1;
+            shape.tick(black_box(t));
+        }
+    }
+    black_box(shape)
+}
+
 // The gate's limit is on this group alone. The shapes are whole
 // workloads, where an inlining change moves a count by under 0.2%; the
 // build benchmarks' counts move by up to 12% when a function gains a second
@@ -65,5 +109,5 @@ library_benchmark_group!(
     name = shapes;
     config = LibraryBenchmarkConfig::default()
         .tool(Callgrind::default().soft_limits([(EventKind::Ir, 5.0)]));
-    benchmarks = shallow, frame, frame_unbatched, fan_out
+    benchmarks = shallow, frame, frame_unbatched, fan_out, ui
 );
