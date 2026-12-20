@@ -107,7 +107,7 @@ impl<M: Mode> BuildContext<M> {
         if flags & LISTENERS != 0 {
             self.s.dispatch.push(me);
         }
-        self.remember(me);
+        self.remember_fired(me);
     }
 
     // ----------------------------------------------------------- the transaction

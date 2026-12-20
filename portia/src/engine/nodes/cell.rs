@@ -20,6 +20,7 @@ pub(crate) struct ConstantNode<A>(Marker<A>);
 impl<M: Mode, A: Trace + 'static> NodeOps<M> for ConstantNode<A> {
     const OPS: Ops<M> = Ops {
         trace: trace_cell::<M, A>,
+        traces: true,
         ..Ops::<M>::DEFAULT
     };
 }
@@ -56,6 +57,7 @@ where
         eval: eval_hold::<M, S>,
         commit: commit_cell::<M, S::Event>,
         trace: trace_cell::<M, S::Event>,
+        traces: true,
         ..Ops::<M>::DEFAULT
     };
 }
@@ -95,6 +97,7 @@ where
         eval: eval_accumulate::<M, S, St, F>,
         commit: commit_cell::<M, St>,
         trace: trace_cell::<M, St>,
+        traces: true,
         ..Ops::<M>::DEFAULT
     };
 }
@@ -146,6 +149,7 @@ where
         eval: eval_in_place::<M, S, St>,
         commit: commit_in_place::<M, S, St, F>,
         trace: trace_in_place::<M, St>,
+        traces: true,
         ..Ops::<M>::DEFAULT
     };
 }
@@ -203,6 +207,7 @@ where
     const OPS: Ops<M> = Ops {
         eval: eval_scan::<M, S, St, B, F>,
         trace: trace_scan::<M, St>,
+        traces: true,
         clear_slot: clear_slot::<M, B>,
         ..Ops::<M>::DEFAULT
     };

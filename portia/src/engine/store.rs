@@ -49,8 +49,8 @@ pub(crate) struct Store<M: Mode> {
     /// The young nodes: created since the last full collection, and not
     /// freed by a minor one.
     pub(crate) young: Vec<u32>,
-    /// Old nodes that may hold a reference to a young one: they fired, or
-    /// their switch moved, since they were old.
+    /// Old nodes that may hold a reference to a young one: since they were
+    /// old, they fired with a traced value or state, or their switch moved.
     pub(crate) remembered: Vec<u32>,
 }
 
@@ -110,6 +110,7 @@ impl<M: Mode> Store<M> {
             pos: 0,
             kind,
             flags: flags | LIVE,
+            traces: ops.traces,
         };
         self.live += 1;
         self.allocated += 1;
@@ -302,31 +303,41 @@ impl<M: Mode> BuildContext<M> {
     }
 
     /// Generational prototype: node `n` may have gained a reference to a
-    /// young node, so if it is old it joins the remembered set.
+    /// young node, so if it is old it joins the remembered set. A switch's
+    /// move to a younger inner calls this, though its outer's value already
+    /// names that inner.
     ///
-    /// Only a value can make that reference. A node's dependencies and
-    /// reach name nodes from its own transaction or earlier ones (`depends`
-    /// refuses a younger token), and collection runs between transactions,
-    /// so they never point from old to young. A value changes only when its
-    /// node fires, which is where this is called; a switch's move to a
-    /// younger inner calls it too, though its outer's value already names
-    /// that inner.
+    /// Only a traced value can make that reference. A node's dependencies
+    /// and reach name nodes from its own transaction or earlier ones
+    /// (`depends` refuses a younger token), and collection runs between
+    /// transactions, so they never point from old to young.
     #[inline(always)]
     pub(crate) fn remember(&mut self, n: u32) {
         if self.store.generational {
-            self.remember_slow(n);
+            self.remember_slow(n, false);
+        }
+    }
+
+    /// [`remember`](Self::remember) for node `n`, which fired: a cell's
+    /// value and a scan's state change only when their node fires. A node
+    /// that traces nothing is skipped, a stream above all, whose event is
+    /// gone with its transaction.
+    #[inline(always)]
+    pub(crate) fn remember_fired(&mut self, n: u32) {
+        if self.store.generational {
+            self.remember_slow(n, true);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn remember_slow(&mut self, n: u32) {
+    fn remember_slow(&mut self, n: u32, fired: bool) {
         let store = &mut self.store;
-        let last_full = store.last_full;
         let h = &mut store.hot[n as usize];
-        if h.created <= last_full && h.flags & REMEMBERED == 0 {
-            h.flags |= REMEMBERED;
-            store.remembered.push(n);
+        if h.created > store.last_full || h.flags & REMEMBERED != 0 || (fired && !h.traces) {
+            return;
         }
+        h.flags |= REMEMBERED;
+        store.remembered.push(n);
     }
 }

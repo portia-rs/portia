@@ -156,6 +156,9 @@ pub(crate) struct Hot {
     pub(crate) pos: u32,
     pub(crate) kind: Kind,
     pub(crate) flags: u8,
+    /// Generational prototype: its ops' `traces`, kept in padding here so
+    /// that firing reads it from the line it already has.
+    pub(crate) traces: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<Hot>() == 32);
@@ -326,6 +329,9 @@ pub struct Ops<M: Mode> {
     /// Collection: visits the tokens in the committed value of a stateful
     /// cell, or in `scan`'s state, which lives in the program.
     pub(crate) trace: TraceFn<M>,
+    /// Whether `trace` is one that visits anything. Generational prototype:
+    /// only such a node can come to name a younger one by firing.
+    pub(crate) traces: bool,
     /// Collection: empties a stream slot, so an event holding a token
     /// neither roots nor dangles, and an event type needs no `Trace`.
     pub(crate) clear_slot: fn(&mut Data<M>),
@@ -373,6 +379,7 @@ impl<M: Mode> Ops<M> {
         end_children: no_end_children::<M>,
         coalesce: no_coalesce::<M>,
         trace: no_trace::<M>,
+        traces: false,
         clear_slot: no_clear_slot::<M>,
         fire: no_fire::<M>,
     };

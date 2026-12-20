@@ -131,9 +131,9 @@ impl<M: Mode> BuildContext<M> {
     /// Old nodes count as live. A young node is reached from a root made
     /// since the last full collection (an anchor, a queued registration, a
     /// listener on a young node), or from a node in the remembered set,
-    /// which holds every old node that fired, or whose switch moved, since
-    /// it became old: the only ways an old node comes to name a young one
-    /// (see `remember`). A remembered node stays only while it still names
+    /// which holds every old node that fired with a traced value or state,
+    /// or whose switch moved, since it became old: the only ways an old
+    /// node comes to name a young one (see `remember`). A remembered node stays only while it still names
     /// one.
     /// Stream slots aren't cleared: a stale slot is never read, and a young
     /// node's slot goes with it.
