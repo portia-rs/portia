@@ -30,7 +30,7 @@
 use alloc::vec::Vec;
 use core::mem;
 
-use super::{Data, LISTENERS, LIVE, NOOP, WATCHED, cell, in_place, slot_mut};
+use super::{Data, LISTENERS, LIVE, NOOP, REMEMBERED, WATCHED, cell, in_place, slot_mut};
 use crate::build::BuildContext;
 use crate::io::IoQueue;
 use crate::mode::Mode;
@@ -106,8 +106,251 @@ impl<M: Mode> BuildContext<M> {
         if freed > 0 {
             self.prune();
         }
+        self.promote();
         self.in_tx = false;
         freed
+    }
+
+    /// Generational prototype: after a full collection every survivor is
+    /// old, so the young list and the remembered set start empty, and so do
+    /// the anchors made since.
+    fn promote(&mut self) {
+        let store = &mut self.store;
+        store.young.clear();
+        for &n in &store.remembered {
+            store.hot[n as usize].flags &= !REMEMBERED;
+        }
+        store.remembered.clear();
+        store.last_full = self.tx;
+        self.anchors_old = self.anchors.len();
+    }
+
+    /// Generational prototype: collects the young nodes nothing reaches,
+    /// without walking the old ones, and returns how many it freed.
+    ///
+    /// Old nodes count as live. A young node is reached from a root made
+    /// since the last full collection (an anchor, a queued registration, a
+    /// listener on a young node), or from a node in the remembered set,
+    /// which holds every old node that fired, or whose switch moved, since
+    /// it became old: the only ways an old node comes to name a young one
+    /// (see `remember`). A remembered node stays only while it still names
+    /// one.
+    /// Stream slots aren't cleared: a stale slot is never read, and a young
+    /// node's slot goes with it.
+    ///
+    /// A debug build marks the whole graph first, as a full collection
+    /// would, and panics if this frees a node that marking reached.
+    pub(crate) fn collect_minor(&mut self) -> usize {
+        assert!(
+            !self.in_tx,
+            "portia: the graph is poisoned: a panic escaped an earlier transaction"
+        );
+        self.in_tx = true;
+        let before = self.store.live;
+        #[cfg(debug_assertions)]
+        let reachable = self.young_reached_by_a_full_mark();
+        self.s.visit_epoch += 1;
+        let epoch = self.s.visit_epoch;
+        let mut gray = mem::take(&mut self.s.gray);
+        // Anchors made since the last full collection: drop the released,
+        // shade the rest. The older ones name old nodes.
+        let old = self.anchors_old.min(self.anchors.len());
+        let mut kept = old;
+        for k in old..self.anchors.len() {
+            if self.anchors[k].1.is_live() {
+                self.anchors.swap(kept, k);
+                kept += 1;
+            }
+        }
+        self.anchors.truncate(kept);
+        for k in old..self.anchors.len() {
+            let i = self.anchors[k].0;
+            self.shade_young(&mut gray, epoch, i);
+        }
+        let mut waiting = Vec::new();
+        self.io.roots(&mut waiting);
+        #[cfg(all(
+            target_has_atomic = "ptr",
+            any(feature = "std", feature = "critical-section")
+        ))]
+        self.boundary.inbox.roots(&mut waiting);
+        for token in waiting {
+            if let Ok(i) = self.lookup(token) {
+                self.shade_young(&mut gray, epoch, i);
+            }
+        }
+        // Listeners on young nodes.
+        for k in 0..self.store.young.len() {
+            let n = self.store.young[k] as usize;
+            if self.store.hot[n].flags & LISTENERS == 0 {
+                continue;
+            }
+            let list = &mut self.store.listeners[n];
+            list.retain(|e| e.flag.is_live());
+            if list.is_empty() {
+                self.store.hot[n].flags &= !LISTENERS;
+            } else {
+                self.shade_young(&mut gray, epoch, n as u32);
+            }
+        }
+        // The remembered set.
+        let mut remembered = mem::take(&mut self.store.remembered);
+        remembered.retain(|&n| {
+            let names_young = self.reach_young(n, &mut gray, epoch);
+            if !names_young {
+                self.store.hot[n as usize].flags &= !REMEMBERED;
+            }
+            names_young
+        });
+        self.store.remembered = remembered;
+        while let Some(n) = gray.pop() {
+            self.reach_young(n, &mut gray, epoch);
+        }
+        self.s.gray = gray;
+        // Sweep the young list alone.
+        let mut young = mem::take(&mut self.store.young);
+        let mut freed = Vec::new();
+        young.retain(|&n| {
+            let live = self.store.cold[n as usize].visit == epoch;
+            if !live {
+                self.store.free(n);
+                freed.push(n);
+            }
+            live
+        });
+        self.store.young = young;
+        #[cfg(debug_assertions)]
+        for n in reachable {
+            assert!(
+                self.store.hot[n as usize].flags & LIVE != 0,
+                "portia engine: a minor collection freed node {n}, which a full mark reaches"
+            );
+        }
+        self.prune_around(&freed);
+        self.in_tx = false;
+        before - self.store.live
+    }
+
+    /// Marks node `i` reached and queues it, if it is young. Says whether
+    /// it is.
+    fn shade_young(&mut self, gray: &mut Vec<u32>, epoch: u64, i: u32) -> bool {
+        if self.store.hot[i as usize].created <= self.store.last_full {
+            return false;
+        }
+        let cold = &mut self.store.cold[i as usize];
+        if cold.visit != epoch {
+            cold.visit = epoch;
+            gray.push(i);
+        }
+        true
+    }
+
+    /// Shades the young nodes node `n` reaches: its dependencies, its
+    /// recorded reach and the tokens in its committed value. Says whether
+    /// it reaches any.
+    fn reach_young(&mut self, n: u32, gray: &mut Vec<u32>, epoch: u64) -> bool {
+        let at = n as usize;
+        let mut young = false;
+        let mut k = 0;
+        while k < self.store.relations[at].deps.len() {
+            let d = self.store.relations[at].deps[k];
+            young |= self.shade_young(gray, epoch, d);
+            k += 1;
+        }
+        let mut k = 0;
+        while k < self.store.cold[at].reach.len() {
+            let r = self.store.cold[at].reach[k];
+            young |= self.shade_young(gray, epoch, r);
+            k += 1;
+        }
+        let traced = mem::take(&mut self.s.traced);
+        let mut tracer = Tracer { visited: traced };
+        let parts = self.store.parts[at].as_deref().unwrap_or(&[]);
+        (self.store.ops[at].trace)(&self.store.data[at], parts, &mut tracer);
+        let mut traced = tracer.visited;
+        for token in traced.drain(..) {
+            if let Ok(i) = self.lookup(token) {
+                young |= self.shade_young(gray, epoch, i);
+            }
+        }
+        self.s.traced = traced;
+        young
+    }
+
+    /// Prunes the survivors that the freed nodes named: the only nodes
+    /// whose dependents, watchers or affine claims can name a freed one.
+    fn prune_around(&mut self, freed: &[u32]) {
+        // Marking is done, so a fresh visit epoch dedups.
+        self.s.visit_epoch += 1;
+        let epoch = self.s.visit_epoch;
+        for &f in freed {
+            let f = f as usize;
+            let mut k = 0;
+            loop {
+                let deps = self.store.relations[f].deps.len();
+                let reach = self.store.cold[f].reach.len();
+                let n = if k < deps {
+                    self.store.relations[f].deps[k]
+                } else if k < deps + reach {
+                    self.store.cold[f].reach[k - deps]
+                } else if k == deps + reach {
+                    self.store.cold[f].partner
+                } else {
+                    break;
+                };
+                k += 1;
+                let at = n as usize;
+                if n != NOOP
+                    && self.store.hot[at].flags & LIVE != 0
+                    && self.store.cold[at].visit != epoch
+                {
+                    self.store.cold[at].visit = epoch;
+                    self.prune_node(at);
+                }
+            }
+        }
+    }
+
+    /// The young nodes a full collection's marking would reach, for the
+    /// debug check of a minor one. Doesn't change listener lists.
+    #[cfg(debug_assertions)]
+    fn young_reached_by_a_full_mark(&mut self) -> Vec<u32> {
+        self.s.visit_epoch += 1;
+        let epoch = self.s.visit_epoch;
+        let mut gray = mem::take(&mut self.s.gray);
+        for k in 0..self.anchors.len() {
+            let (i, live) = (self.anchors[k].0, self.anchors[k].1.is_live());
+            if live {
+                self.shade(&mut gray, epoch, i);
+            }
+        }
+        let mut waiting = Vec::new();
+        self.io.roots(&mut waiting);
+        #[cfg(all(
+            target_has_atomic = "ptr",
+            any(feature = "std", feature = "critical-section")
+        ))]
+        self.boundary.inbox.roots(&mut waiting);
+        for token in waiting {
+            if let Ok(i) = self.lookup(token) {
+                self.shade(&mut gray, epoch, i);
+            }
+        }
+        for n in 1..self.store.hot.len() {
+            if self.store.hot[n].flags & LISTENERS != 0
+                && self.store.listeners[n].iter().any(|e| e.flag.is_live())
+            {
+                self.shade(&mut gray, epoch, n as u32);
+            }
+        }
+        self.mark_reach(&mut gray, epoch);
+        self.s.gray = gray;
+        self.store
+            .young
+            .iter()
+            .copied()
+            .filter(|&n| self.store.cold[n as usize].visit == epoch)
+            .collect()
     }
 
     /// Empties the slot of every live stream node.
@@ -195,24 +438,28 @@ impl<M: Mode> BuildContext<M> {
     /// reused slot is never mistaken for the node it held before. A live
     /// node's dependencies and reach are live, since it reached them.
     fn prune(&mut self) {
+        for n in 1..self.store.hot.len() {
+            if self.store.hot[n].flags & LIVE != 0 {
+                self.prune_node(n);
+            }
+        }
+    }
+
+    /// Takes the freed nodes out of what live node `n` records.
+    fn prune_node(&mut self, n: usize) {
         let store = &mut self.store;
         let hot = &mut store.hot;
-        for n in 1..hot.len() {
-            if hot[n].flags & LIVE == 0 {
-                continue;
-            }
-            let live = |i: &u32| hot[*i as usize].flags & LIVE != 0;
-            store.relations[n].dependents.retain(live);
-            let cold = &mut store.cold[n];
-            let consumer = cold.affine_consumer;
-            if consumer != NOOP && !live(&consumer) {
-                cold.affine_consumer = NOOP;
-            }
-            if hot[n].flags & WATCHED != 0 {
-                cold.watchers.retain(live);
-                if cold.watchers.is_empty() {
-                    hot[n].flags &= !WATCHED;
-                }
+        let live = |i: &u32| hot[*i as usize].flags & LIVE != 0;
+        store.relations[n].dependents.retain(live);
+        let cold = &mut store.cold[n];
+        let consumer = cold.affine_consumer;
+        if consumer != NOOP && !live(&consumer) {
+            cold.affine_consumer = NOOP;
+        }
+        if hot[n].flags & WATCHED != 0 {
+            cold.watchers.retain(|i| hot[*i as usize].flags & LIVE != 0);
+            if cold.watchers.is_empty() {
+                hot[n].flags &= !WATCHED;
             }
         }
     }

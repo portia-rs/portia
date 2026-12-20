@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::panic::Location;
 
-use super::{Cold, Data, Entry, Hot, Kind, LIVE, NOOP, Ops, Relations, Tx};
+use super::{Cold, Data, Entry, Hot, Kind, LIVE, NOOP, Ops, REMEMBERED, Relations, Tx};
 use crate::build::BuildContext;
 use crate::mode::Mode;
 use crate::token::Token;
@@ -40,6 +40,18 @@ pub(crate) struct Store<M: Mode> {
     pub(crate) allocated: usize,
     /// Slots retired at the maximum generation, never to be reused.
     pub(crate) retired: usize,
+    /// Generational prototype: whether the young list and the remembered
+    /// set are kept.
+    pub(crate) generational: bool,
+    /// The serial of the last full collection: a node created after it is
+    /// young.
+    pub(crate) last_full: Tx,
+    /// The young nodes: created since the last full collection, and not
+    /// freed by a minor one.
+    pub(crate) young: Vec<u32>,
+    /// Old nodes that may hold a reference to a young one: they fired, or
+    /// their switch moved, since they were old.
+    pub(crate) remembered: Vec<u32>,
 }
 
 impl<M: Mode> Store<M> {
@@ -56,6 +68,10 @@ impl<M: Mode> Store<M> {
             live: 0,
             allocated: 0,
             retired: 0,
+            generational: false,
+            last_full: 0,
+            young: Vec::new(),
+            remembered: Vec::new(),
         };
         let noop = store.alloc(
             Kind::Noop,
@@ -97,6 +113,22 @@ impl<M: Mode> Store<M> {
         };
         self.live += 1;
         self.allocated += 1;
+        let index = self.place(hot, data, parts, ops, at);
+        if self.generational {
+            self.young.push(index);
+        }
+        index
+    }
+
+    /// Puts a new node in the oldest freed slot, or a new one at the end.
+    fn place(
+        &mut self,
+        hot: Hot,
+        data: Data<M>,
+        parts: Box<[M::Carrier]>,
+        ops: &'static Ops<M>,
+        at: &'static Location<'static>,
+    ) -> u32 {
         if let Some(index) = self.free.pop_front() {
             let n = index as usize;
             debug_assert!(self.hot[n].flags & LIVE == 0 && self.listeners[n].is_empty());
@@ -267,5 +299,34 @@ impl<M: Mode> BuildContext<M> {
     pub(crate) fn link(&mut self, from: u32, to: u32) {
         self.store.relations[from as usize].dependents.push(to);
         self.store.relations[to as usize].deps.push(from);
+    }
+
+    /// Generational prototype: node `n` may have gained a reference to a
+    /// young node, so if it is old it joins the remembered set.
+    ///
+    /// Only a value can make that reference. A node's dependencies and
+    /// reach name nodes from its own transaction or earlier ones (`depends`
+    /// refuses a younger token), and collection runs between transactions,
+    /// so they never point from old to young. A value changes only when its
+    /// node fires, which is where this is called; a switch's move to a
+    /// younger inner calls it too, though its outer's value already names
+    /// that inner.
+    #[inline(always)]
+    pub(crate) fn remember(&mut self, n: u32) {
+        if self.store.generational {
+            self.remember_slow(n);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remember_slow(&mut self, n: u32) {
+        let store = &mut self.store;
+        let last_full = store.last_full;
+        let h = &mut store.hot[n as usize];
+        if h.created <= last_full && h.flags & REMEMBERED == 0 {
+            h.flags |= REMEMBERED;
+            store.remembered.push(n);
+        }
     }
 }

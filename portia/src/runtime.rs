@@ -113,6 +113,10 @@ pub struct Runtime<M: Mode = Local> {
     released_before: usize,
     /// Live nodes after the last collection, zero before the first.
     baseline: usize,
+    /// Generational prototype: the released count, and the young nodes,
+    /// as the last minor collection left them.
+    released_before_minor: usize,
+    young_baseline: usize,
     policy: CollectionPolicy,
     /// `set_collect_after_every_unit`.
     stress: bool,
@@ -238,10 +242,33 @@ impl<M: Mode> Runtime<M> {
     /// An empty runtime of mode `M`, for [`local`](Runtime::local) and
     /// [`threaded`](Runtime::threaded).
     fn empty() -> Self {
+        #[cfg_attr(not(feature = "std"), allow(unused_mut))]
+        let mut runtime = Self::empty_default();
+        // Generational prototype: `PORTIA_GC=generational` runs every
+        // runtime under that policy, and `PORTIA_GC=generational-stress`
+        // with a minor collection after every unit, so the whole suite can
+        // run against the minor collector and its debug check.
+        #[cfg(feature = "std")]
+        match std::env::var("PORTIA_GC").as_deref() {
+            Ok("generational") => runtime.set_collection_policy(CollectionPolicy::Generational),
+            Ok("generational-stress") => {
+                runtime.set_collection_policy(CollectionPolicy::Generational);
+                runtime.stress = true;
+            }
+            // The control: a full collection after every unit.
+            Ok("full-stress") => runtime.stress = true,
+            _ => {}
+        }
+        runtime
+    }
+
+    fn empty_default() -> Self {
         Runtime {
             build: BuildContext::new(),
             released_before: 0,
             baseline: 0,
+            released_before_minor: 0,
+            young_baseline: 0,
             policy: CollectionPolicy::Automatic,
             stress: false,
             stale_operations: 0,
@@ -434,6 +461,9 @@ impl<M: Mode> Runtime<M> {
     /// before the next one, so that what a unit made and nothing anchored is
     /// gone by the time I/O code sees it (RFD 3: anchor it at the boundary).
     pub(crate) fn collect_if_due(&mut self) {
+        if self.policy == CollectionPolicy::Generational {
+            return self.collect_generational_if_due();
+        }
         let due = self.stress
             || (self.policy == CollectionPolicy::Automatic
                 && self
@@ -452,8 +482,46 @@ impl<M: Mode> Runtime<M> {
         let released = self.build.released.count();
         self.build.collect();
         self.released_before = released;
+        self.released_before_minor = released;
         self.baseline = self.build.store.live;
+        self.young_baseline = 0;
         self.build.store.allocated = 0;
+    }
+
+    /// Generational prototype: a minor collection when the nodes allocated
+    /// and the guards released since the last one exceed the young nodes it
+    /// left, or `NURSERY` if that's more; then a full one if the young
+    /// survivors exceed the old generation, or `FULL_FLOOR` if that's more,
+    /// or if the guards released since the last full collection do: a guard
+    /// that rooted old nodes only a full collection can act on. The first
+    /// collection is full.
+    fn collect_generational_if_due(&mut self) {
+        /// The fewest allocations a minor collection waits for.
+        const NURSERY: usize = 64;
+        /// The fewest young survivors a full collection waits for, so a
+        /// small old generation doesn't promote, and so make old garbage
+        /// of, every young survivor.
+        const FULL_FLOOR: usize = 4096;
+        let released = self.build.released.count();
+        let since_minor = released.wrapping_sub(self.released_before_minor);
+        let due = self.stress
+            || self.build.store.allocated.saturating_add(since_minor)
+                > self.young_baseline.max(NURSERY);
+        if !due {
+            return;
+        }
+        if self.baseline == 0 {
+            return self.collect_now();
+        }
+        self.build.collect_minor();
+        self.released_before_minor = released;
+        self.build.store.allocated = 0;
+        self.young_baseline = self.build.store.young.len();
+        if self.young_baseline > self.baseline.max(FULL_FLOOR)
+            || self.released_since() > self.baseline
+        {
+            self.collect_now();
+        }
     }
 
     /// Sends one value in a transaction of its own. Returns after the
@@ -1146,6 +1214,20 @@ impl<M: Mode> Runtime<M> {
     /// Chooses when collection runs. The default is
     /// [`Automatic`](CollectionPolicy::Automatic).
     pub fn set_collection_policy(&mut self, policy: CollectionPolicy) {
+        let generational = policy == CollectionPolicy::Generational;
+        let store = &mut self.build.store;
+        if generational != store.generational {
+            // Every node there now is old, or, leaving, nothing is young.
+            store.generational = generational;
+            store.young.clear();
+            for &n in &store.remembered {
+                store.hot[n as usize].flags &= !crate::engine::REMEMBERED;
+            }
+            store.remembered.clear();
+            store.last_full = self.build.tx;
+            self.build.anchors_old = self.build.anchors.len();
+            self.young_baseline = 0;
+        }
         self.policy = policy;
     }
 
@@ -1606,6 +1688,11 @@ pub enum CollectionPolicy {
     /// Only on [`Runtime::collect_garbage`]: for a frame loop that collects at
     /// the end of a frame, or a high-rate loop that chooses when it pays.
     Manual,
+    /// Prototype, not for merging: minor collections of the nodes made
+    /// since the last full collection, which walk those and the old nodes
+    /// that may name them, and a full collection when the young survivors
+    /// outgrow the old generation. Measured on the UI shape (#25).
+    Generational,
 }
 
 /// Several sends in one instant; the only I/O-side use of the word.

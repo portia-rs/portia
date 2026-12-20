@@ -66,6 +66,9 @@ pub struct BuildContext<M: Mode = Local> {
     /// The anchored nodes, each with the liveness its anchor shares. A
     /// released anchor is taken out at the next collection.
     pub(crate) anchors: Vec<(u32, Liveness)>,
+    /// Generational prototype: anchors before this index were made before
+    /// the last full collection, so they name old nodes.
+    pub(crate) anchors_old: usize,
     /// The count of released guards, which every guard's state shares, so
     /// that a release needs no graph access.
     pub(crate) released: Released,
@@ -89,6 +92,7 @@ impl<M: Mode> BuildContext<M> {
             boundary: Boundary::new(graph_id, &released, &stamps),
             io: M::IoQueue::new(graph_id, &released, &stamps),
             anchors: Vec::new(),
+            anchors_old: 0,
             ownerless: Liveness::ownerless(&released),
             released,
             stamps,

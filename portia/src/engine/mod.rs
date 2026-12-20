@@ -138,6 +138,8 @@ pub(crate) const LIVE: u8 = 1 << 5;
 /// A switch_stream over affine streams: the one consumer of the inner it
 /// links, which it records in that inner's `affine_consumer`.
 pub(crate) const TAKES_AFFINE: u8 = 1 << 6;
+/// Generational prototype: an old node in the remembered set.
+pub(crate) const REMEMBERED: u8 = 1 << 7;
 
 /// What marking and the evaluation loop touch: 32 bytes, two per cache
 /// line.

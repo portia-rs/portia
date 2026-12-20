@@ -352,6 +352,7 @@ impl<M: Mode> BuildContext<M> {
         dependents.remove(p);
         self.store.relations[new as usize].dependents.push(n);
         self.store.relations[n as usize].deps[at] = new;
+        self.remember(n);
         true
     }
 
