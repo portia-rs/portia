@@ -6,6 +6,7 @@ use gungraun::{
 };
 use std::hint::black_box;
 
+use portia::CollectionPolicy;
 use portia_bench::{Beside, FanOut, Frame, Shallow, Ui};
 
 // A thousand transactions of the shallow shape, build included.
@@ -66,7 +67,17 @@ const UI_SCREENS: u64 = 150;
 /// least two screens, the one before and the blank or an older screen, so
 /// the live count falls; one that only adds a screen never does.
 fn ui_setup(beside: Beside, ticks: u64) -> (Ui, u64) {
+    ui_setup_with(beside, ticks, CollectionPolicy::Automatic)
+}
+
+/// Prototype: [`ui_setup`] under the generational policy.
+fn ui_setup_generational(beside: Beside, ticks: u64) -> (Ui, u64) {
+    ui_setup_with(beside, ticks, CollectionPolicy::Generational)
+}
+
+fn ui_setup_with(beside: Beside, ticks: u64, policy: CollectionPolicy) -> (Ui, u64) {
     let mut shape = Ui::new(beside);
+    shape.graph.set_collection_policy(policy);
     let mut x = 0;
     loop {
         let before = shape.graph.live_nodes();
@@ -88,6 +99,9 @@ fn ui_setup(beside: Beside, ticks: u64) -> (Ui, u64) {
 #[bench::fresh(args = (Beside::Nothing, 1), setup = ui_setup)]
 #[bench::fresh_ten_ticks(args = (Beside::Nothing, 10), setup = ui_setup)]
 #[bench::beside_frame(args = (Beside::Frame, 1), setup = ui_setup)]
+#[bench::fresh_generational(args = (Beside::Nothing, 1), setup = ui_setup_generational)]
+#[bench::fresh_ten_ticks_generational(args = (Beside::Nothing, 10), setup = ui_setup_generational)]
+#[bench::beside_frame_generational(args = (Beside::Frame, 1), setup = ui_setup_generational)]
 fn ui(input: (Ui, u64)) -> Ui {
     let (mut shape, ticks) = input;
     let mut t = 0;
