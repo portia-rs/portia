@@ -1710,3 +1710,27 @@ fn two_switch_streams_may_trade_affine_streams_in_one_instant() {
     assert_eq!(first, [(1, 11), (2, 21), (3, 32)]);
     assert_eq!(second, [(1, 13), (2, 23), (3, 31)]);
 }
+
+/// A switch that moves reads its new inner at once, which may not have run
+/// and may have the whole graph upstream of it. Making it run takes no stack.
+#[test]
+fn a_switch_to_the_end_of_a_long_chain_takes_no_stack() {
+    let mut graph = Runtime::local();
+    let (x_in, shown) = graph.build(|b| {
+        let (x, x_in) = b.input::<u32>();
+        let x = x.share(b);
+        let mut end = x;
+        for _ in 0..100_000 {
+            end = end.map(|v| v + 1).share(b);
+        }
+        let end = end.hold(b, 0);
+        let start = b.constant(0);
+        // Built after the chain, so evaluated before it.
+        let picked = x.map(move |_| end).hold(b, start);
+        b.depends(&picked, &[&end, &start]);
+        let shown = picked.switch_cell(b).steps(b).hold(b, 0);
+        (x_in, shown)
+    });
+    graph.send(x_in, 5);
+    assert_eq!(*graph.sample(shown), 100_005);
+}

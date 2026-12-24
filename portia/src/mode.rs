@@ -50,6 +50,7 @@ use core::any::Any;
 
 use crate::build::BuildContext;
 use crate::builder::{AllOps, Portable};
+use crate::engine::nodes::router::Table;
 use crate::engine::{CellValue, Memo, NodeOps, Ops};
 #[cfg(target_has_atomic = "ptr")]
 use crate::io::NoIo;
@@ -156,6 +157,10 @@ pub enum Erase<T> {
     /// `Vec<Option<T>>`, empty: a split's iterators or a defer's events, one
     /// per depth at which the node fired.
     Stack,
+    /// `Vec<T>`: the keys of a router's event.
+    Keys,
+    /// `Table<T>`: a router's selects by key.
+    Table,
 }
 
 /// Whether a graph in this mode may store a `T`.
@@ -233,6 +238,8 @@ macro_rules! erase_body {
             }),
             Erase::Memo => Box::new(Memo::<$t>::new()),
             Erase::Stack => Box::new(Vec::<Option<$t>>::new()),
+            Erase::Keys => Box::new(Vec::<$t>::new()),
+            Erase::Table => Box::new(Table::<$t>::new()),
         }
     };
 }

@@ -42,6 +42,8 @@
 //!   far. A [`State`] is a cell updated in place, and you read it the same
 //!   way, but it has no [`steps`](Cell::steps) or [`calm`](Cell::calm). Use
 //!   `accumulate` rather than `accumulate_mut` for a cell that needs them.
+//! - A [`Router`] sends each event of a stream only to the parts of the
+//!   graph it's for, by key.
 //! - An [`Input`] is the I/O side of a stream: what you
 //!   [`send`](Runtime::send) to. Each send is a transaction of its own, and
 //!   [`Runtime::transaction`] puts several sends in one.
@@ -299,6 +301,7 @@ mod mode;
 pub mod prelude;
 #[cfg(doctest)]
 mod refusals;
+mod router;
 pub mod rules;
 mod runtime;
 #[cfg(any(feature = "std", feature = "critical-section"))]
@@ -327,6 +330,7 @@ pub use mode::{Accepts, Local, Mode};
 /// `#[trace(skip)]` for a field that cannot hold tokens.
 #[cfg(feature = "derive")]
 pub use portia_derive::Trace;
+pub use router::Router;
 pub use runtime::{
     Anchor, Anchored, CollectionPolicy, IoTransaction, Listener, Runtime, Transaction,
 };

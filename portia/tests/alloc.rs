@@ -51,6 +51,7 @@ use std::thread;
 use portia::CollectionPolicy;
 #[cfg(feature = "std")]
 use portia::InputSlot;
+use portia::Router;
 use portia::prelude::*;
 
 struct Counting;
@@ -267,6 +268,17 @@ fn steady_state_transactions_do_not_allocate() {
         // Returned, so that the construct that never fires stays and is
         // marked at every transaction.
         let stage6 = (opens_in, opened, rejected);
+
+        // Two routers reached at once, whose order is worked out again
+        // after each instant that moves a switch, as every drive does. The
+        // second is downstream of the first, and of a switch.
+        let router = Router::new(b, numbers, |x: &u64, keys| keys.extend([x % 4, x % 3]));
+        let selects = [0, 1, 2, 3].map(|k| router.select(b, k).share(b));
+        let some = selects[0].merge(b, selects[1], |l, _| l);
+        let some = some.or_else(b, followed);
+        let behind = Router::new(b, some, |x: &u64, keys| keys.push(x % 2));
+        let routed = [0, 1].map(|k| behind.select(b, k).hold(b, 0u64));
+        let stage6 = (stage6, (selects.to_vec(), routed.to_vec()));
         (
             (numbers_in, bumps_in, open_in),
             (total, both, merged),
@@ -350,7 +362,7 @@ fn steady_state_transactions_do_not_allocate() {
         .listen(taken, move |_| on_take.set(on_take.get() + 1))
         .keep();
 
-    let (opens_in, opened, _rejected) = stage6;
+    let ((opens_in, opened, _rejected), (_selects, routed)) = stage6;
     let (openings, on_opened) = tally();
     graph.listen_cell(opened, move |v| on_opened.set(*v)).keep();
 
@@ -373,6 +385,8 @@ fn steady_state_transactions_do_not_allocate() {
         drive(&mut graph, i);
     }
     let plain = allocations() - before;
+    let ends = [routed[0], routed[1]].map(|c| *graph.sample(c));
+    assert_eq!(ends, [10_000, 9_999], "the routers dispatched");
     // The switch_cell steps at every transaction whose outer steps.
     assert!(switch_views.get() - views_before >= 20_000);
     if let (Some(after), Some(before)) = (relinks(&graph), relinks_before) {

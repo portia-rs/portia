@@ -20,6 +20,18 @@ pub(crate) struct Sched {
     /// The marking walk's stack: the ancestors of the node being walked,
     /// each with how many of its dependents it has visited.
     pub(crate) stack: Vec<(u32, u32)>,
+    /// The pull loop's stack: the nodes being pulled, each with how many of
+    /// its dependencies it has looked at. A pull inside a pull works above
+    /// its caller's part.
+    pub(crate) pulls: Vec<(u32, u32)>,
+    /// Routers marking has reached that haven't run.
+    pub(crate) routers: Vec<u32>,
+    /// The selects that the router that just ran hit.
+    pub(crate) hits: Vec<u32>,
+    /// Counts the changes to what a ranked node depends on, by a switch
+    /// that links or moves or a loop that closes. A rank is good for one
+    /// shape.
+    pub(crate) shape: u64,
     /// Nodes created in this instant, in creation order.
     pub(crate) created: Vec<u32>,
     /// Nodes that commit at the end of this instant.

@@ -17,7 +17,8 @@
 //! checks use, skipping any token that fails the graph or generation check;
 //! frees every live node it did not mark, which bumps the slot's
 //! generation and puts it on the free list or retires it (`Store::free`);
-//! and prunes the dead out of the survivors' dependents lists, watcher
+//! and prunes the dead out of the survivors' dependents lists, routers'
+//! tables, watcher
 //! lists and affine-stream claims. Nothing is counted, so a cycle through
 //! values is collected like anything else.
 //!
@@ -30,7 +31,7 @@
 use alloc::vec::Vec;
 use core::mem;
 
-use super::{Data, LISTENERS, LIVE, NOOP, WATCHED, cell, in_place, slot_mut};
+use super::{Data, LISTENERS, LIVE, NOOP, ROUTER, WATCHED, cell, in_place, slot_mut};
 use crate::build::BuildContext;
 use crate::io::IoQueue;
 use crate::mode::Mode;
@@ -203,6 +204,12 @@ impl<M: Mode> BuildContext<M> {
             }
             let live = |i: &u32| hot[*i as usize].flags & LIVE != 0;
             store.relations[n].dependents.retain(live);
+            if hot[n].flags & ROUTER != 0 {
+                let parts = store.parts[n]
+                    .as_deref_mut()
+                    .expect("portia engine: a node's program is in place");
+                (store.ops[n].forget)(parts, &|i| live(&i));
+            }
             let cold = &mut store.cold[n];
             let consumer = cold.affine_consumer;
             if consumer != NOOP && !live(&consumer) {

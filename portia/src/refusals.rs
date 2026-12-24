@@ -543,3 +543,55 @@
 //! let rc = Rc::new(1u32);
 //! let _ = graph.try_listen_steps(level, move |l| assert!(*l < *rc));
 //! ```
+//!
+//! # Routers
+//!
+//! `Router::new`, an event, a key and a capture:
+//!
+//! ```compile_fail,E0277
+//! # use std::rc::Rc;
+//! # use portia::prelude::*;
+//! # use portia::Router;
+//! let mut events = None;
+//! let _ = Runtime::local().build(|b| events = Some(b.input::<Rc<u32>>().0));
+//! let _ = Runtime::threaded().build(|b| {
+//!     let _ = Router::new(b, events.unwrap(), |n: &Rc<u32>, keys| keys.push(**n));
+//! });
+//! ```
+//!
+//! ```compile_fail,E0277
+//! # use std::rc::Rc;
+//! # use portia::prelude::*;
+//! # use portia::Router;
+//! let _ = Runtime::threaded().build(|b| {
+//!     let (numbers, _numbers_in) = b.input::<u32>();
+//!     let _ = Router::new(b, numbers, |n: &u32, keys| keys.push(Rc::new(*n)));
+//! });
+//! ```
+//!
+//! ```compile_fail,E0277
+//! # use std::rc::Rc;
+//! # use portia::prelude::*;
+//! # use portia::Router;
+//! let _ = Runtime::threaded().build(|b| {
+//!     let (numbers, _numbers_in) = b.input::<u32>();
+//!     let by = Rc::new(5u32);
+//!     let _ = Router::new(b, numbers, move |n: &u32, keys| keys.push(n % *by));
+//! });
+//! ```
+//!
+//! `select`, a key:
+//!
+//! ```compile_fail,E0277
+//! # use std::rc::Rc;
+//! # use portia::prelude::*;
+//! # use portia::Router;
+//! let mut router = None;
+//! let _ = Runtime::local().build(|b| {
+//!     let (numbers, _numbers_in) = b.input::<u32>();
+//!     router = Some(Router::new(b, numbers, |n: &u32, keys| keys.push(Rc::new(*n))));
+//! });
+//! let _ = Runtime::threaded().build(|b| {
+//!     let _ = router.unwrap().select(b, Rc::new(1u32));
+//! });
+//! ```

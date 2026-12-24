@@ -10,7 +10,7 @@ use std::cell::Cell as StdCell;
 use std::hint::black_box;
 use std::rc::Rc;
 
-use portia::{Builder, Cell, Input, Listener, Runtime, Shared, Source};
+use portia::{Builder, Cell, Input, Listener, Router, Runtime, Shared, Source};
 
 /// Rounds of [`payload`]: about 55 ns of the user's own work on the machine
 /// the stage 1 bar was measured on.
@@ -290,9 +290,70 @@ impl Default for FanOutBaseline {
     }
 }
 
+/// Selects on each router of the dispatch shape.
+pub const SELECTS: u32 = 1000;
+
+/// The dispatch shape: one input into two routers of [`SELECTS`] selects,
+/// each held, and each event for one select of each. What an event costs
+/// must not grow with the selects it isn't for, nor with the search that
+/// puts the routers in order.
+pub struct Dispatch {
+    pub graph: Runtime,
+    pub input: Input<u32>,
+    pub held: Vec<Cell<u32>>,
+}
+
+impl Dispatch {
+    pub fn new() -> Self {
+        let mut graph = Runtime::local();
+        let (input, held) = graph.build(|b| {
+            let (numbers, input) = b.input::<u32>();
+            let numbers = numbers.share(b);
+            let routers =
+                [(); 2].map(|()| Router::new(b, numbers, |n: &u32, keys| keys.push(n % SELECTS)));
+            let held = routers
+                .iter()
+                .flat_map(|r| (0..SELECTS).map(move |k| (r, k)))
+                .map(|(r, k)| r.select(b, k).hold(b, 0))
+                .collect();
+            (input, held)
+        });
+        Dispatch { graph, input, held }
+    }
+
+    /// One transaction.
+    #[inline]
+    pub fn send(&mut self, x: u32) {
+        self.graph.send(self.input, x);
+    }
+
+    pub fn checksum(&self) -> u64 {
+        self.held
+            .iter()
+            .map(|c| u64::from(*self.graph.sample(*c)))
+            .sum()
+    }
+}
+
+impl Default for Dispatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dispatch_shape_holds_the_last_event_of_each_key() {
+        let mut dispatch = Dispatch::new();
+        for x in 0..3 * SELECTS {
+            dispatch.send(x);
+        }
+        let last = u64::from(2 * SELECTS)..u64::from(3 * SELECTS);
+        assert_eq!(dispatch.checksum(), 2 * last.sum::<u64>());
+    }
 
     #[test]
     fn the_shallow_shapes_agree_with_their_baseline() {

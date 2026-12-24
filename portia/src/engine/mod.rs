@@ -39,6 +39,7 @@ mod collect;
 mod loops;
 pub(crate) mod nodes;
 mod pull;
+mod routing;
 mod sched;
 mod store;
 mod tx;
@@ -121,6 +122,9 @@ pub enum Kind {
     /// `switch_stream`: reads its current inner; its outer is reach plus a
     /// watcher.
     SwitchStream,
+    /// A router. Its dependents are its selects, and marking follows only
+    /// those that its event names.
+    Router,
 }
 
 /// The node has listeners: queue it for dispatch when it fires.
@@ -138,6 +142,8 @@ pub(crate) const LIVE: u8 = 1 << 5;
 /// A switch_stream over affine streams: the one consumer of the inner it
 /// links, which it records in that inner's `affine_consumer`.
 pub(crate) const TAKES_AFFINE: u8 = 1 << 6;
+/// A router: marking stops at it and queues it.
+pub(crate) const ROUTER: u8 = 1 << 7;
 
 /// What marking and the evaluation loop touch: 32 bytes, two per cache
 /// line.
@@ -199,6 +205,10 @@ pub(crate) struct Cold {
     /// The switch_stream taking events from this affine stream, or node 0
     /// for none: the run-time backstop of the one-consumer rule.
     pub(crate) affine_consumer: u32,
+    /// The most routers on any one path upstream of this node, when
+    /// `ranked` is the graph's current shape (`rank`).
+    pub(crate) rank: u32,
+    pub(crate) ranked: u64,
 }
 
 impl Cold {
@@ -217,6 +227,8 @@ impl Cold {
             relink: 0,
             visit: 0,
             affine_consumer: 0,
+            rank: 0,
+            ranked: 0,
         }
     }
 
@@ -235,6 +247,7 @@ impl Cold {
         self.relink = 0;
         self.visit = 0;
         self.affine_consumer = 0;
+        self.ranked = 0;
     }
 }
 
@@ -291,6 +304,9 @@ pub(crate) type TraceFn<M> = fn(&Data<M>, &[<M as Mode>::Carrier], &mut Tracer);
 /// An input starts with an event whose type its caller does not know.
 pub(crate) type FireFn<M> = fn(&mut BuildContext<M>, u32, &mut dyn Any) -> Result<(), DoubleSend>;
 
+/// Collection takes the nodes that aren't live out of a router's table.
+pub(crate) type ForgetFn<M> = fn(&mut [<M as Mode>::Carrier], &dyn Fn(u32) -> bool);
+
 /// A node type's static functions, monomorphized at materialization and
 /// promoted to `'static`. Entries a kind does not use are no-ops.
 pub struct Ops<M: Mode> {
@@ -335,6 +351,8 @@ pub struct Ops<M: Mode> {
         allow(dead_code)
     )]
     pub(crate) fire: FireFn<M>,
+    /// Collection: a router forgets the selects that aren't live.
+    pub(crate) forget: ForgetFn<M>,
 }
 
 fn no_eval<M: Mode>(_: &mut [M::Carrier], _: &mut BuildContext<M>, _: u32) {}
@@ -354,6 +372,7 @@ fn no_end_children<M: Mode>(_: &mut [M::Carrier]) {}
 fn no_coalesce<M: Mode>(_: &mut [M::Carrier], _: &mut Data<M>, _: &mut dyn Any) {}
 fn no_trace<M: Mode>(_: &Data<M>, _: &[M::Carrier], _: &mut Tracer) {}
 fn no_clear_slot<M: Mode>(_: &mut Data<M>) {}
+fn no_forget<M: Mode>(_: &mut [M::Carrier], _: &dyn Fn(u32) -> bool) {}
 fn no_fire<M: Mode>(_: &mut BuildContext<M>, n: u32, _: &mut dyn Any) -> Result<(), DoubleSend> {
     unreachable!("portia engine: node {n} is not an input")
 }
@@ -373,6 +392,7 @@ impl<M: Mode> Ops<M> {
         trace: no_trace::<M>,
         clear_slot: no_clear_slot::<M>,
         fire: no_fire::<M>,
+        forget: no_forget::<M>,
     };
 }
 
