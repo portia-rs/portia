@@ -116,6 +116,7 @@ impl<M: Mode> BuildContext<M> {
              one consumer; share the streams to switch to them from several places"
         );
         self.link(d, l);
+        self.unrank(l);
     }
 
     /// A stream loop's forward: a stream node whose program panics if run,
@@ -158,6 +159,7 @@ impl<M: Mode> BuildContext<M> {
         self.store.parts[n] = Some(Box::new([chain]));
         self.store.ops[n] = ops;
         self.link(dependency, l);
+        self.unrank(l);
         self.set_reach(l, cells);
     }
 

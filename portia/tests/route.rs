@@ -1,13 +1,10 @@
-//! The laws of `route`, a dispatch of one stream to many consumers by a key
-//! each event carries: the dual of `switch_stream`, which picks one source
-//! for one consumer. Portia has no router yet. This file holds the
-//! contract one must meet, checked here against a reference built from
-//! filters, so that an engine version can be dropped in for it.
+//! The laws of a router: a dispatch of one stream to many consumers by a
+//! key each event carries, the dual of `switch_stream`, which picks one
+//! source for one consumer.
 //!
-//! `route key s` is a router. `select_fresh` mints a key nobody else holds
-//! and returns `filter (λa. key a == Some k) s`. Minting is what makes one
-//! consumer per key hold by construction, so an engine router can move each
-//! event to its one consumer instead of cloning it.
+//! They're checked through minted keys, a counter over [`Router`] that hands
+//! out a key nobody else holds, since that's what gives each key one
+//! consumer. `tests/router.rs` checks keys the caller chooses.
 //!
 //! The laws, for random runs of opens, sends and drops:
 //!
@@ -28,33 +25,31 @@ use std::rc::Rc;
 
 use proptest::prelude::*;
 
+use portia::Router;
 use portia::prelude::*;
-use portia::{Anchored, Shared, Trace};
 
 /// The plain order, then seeds for RFD 1's order shuffle.
 const SEEDS: [Option<u64>; 6] = [None, Some(0), Some(1), Some(7), Some(42), Some(1 << 40)];
 
-/// A key a router minted.
+/// A key that was minted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Trace)]
 struct Key(u64);
 
-/// The key an event is for, if any.
-type KeyOf<A> = Rc<dyn Fn(&A) -> Option<Key>>;
-
-/// The reference router: each select is a filter over a shared stream, so
-/// dispatch costs one filter per select, and each select clones the event.
-struct Router<A: 'static> {
-    source: Shared<Rc<A>>,
-    key: KeyOf<A>,
+/// Minted keys, as a layer over a router.
+struct Minted<A> {
+    router: Router<Key, Rc<A>>,
     /// Minting names a consumer; no cell depends on it.
     next: Rc<StdCell<u64>>,
 }
 
-impl<A: 'static> Router<A> {
-    fn new(source: Shared<Rc<A>>, key: impl Fn(&A) -> Option<Key> + 'static) -> Self {
-        Router {
-            source,
-            key: Rc::new(key),
+impl<A: 'static> Minted<A> {
+    fn new(
+        b: &mut BuildContext,
+        source: Shared<Rc<A>>,
+        key: impl Fn(&A) -> Option<Key> + 'static,
+    ) -> Self {
+        Minted {
+            router: Router::new(b, source, move |a, keys| keys.extend(key(a))),
             next: Rc::default(),
         }
     }
@@ -62,9 +57,7 @@ impl<A: 'static> Router<A> {
     fn select_fresh(&self, b: &mut BuildContext) -> (Key, Stream<Rc<A>>) {
         let k = Key(self.next.get());
         self.next.set(k.0 + 1);
-        let key = self.key.clone();
-        let selected = self.source.filter(move |a| key(a) == Some(k)).node(b);
-        (k, selected)
+        (k, self.router.select(b, k))
     }
 }
 
@@ -127,13 +120,14 @@ fn run(steps: &[Step], seed: Option<u64>) -> Outcome {
     let (events_in, opens) = graph.build(|b| {
         let (events, events_in) = b.input::<Rc<Event>>();
         let events = events.share(b);
-        let router = Router::new(events, |e: &Event| match e {
+        let minted = Minted::new(b, events, |e: &Event| match e {
             Event::Open(k, _) | Event::To(k, _) => Some(*k),
         });
         let beside = events;
+        let router = minted.router;
         let opens = events.construct(b, move |b, e| {
             let Event::Open(..) = *e else { return None };
-            let (k, selected) = router.select_fresh(b);
+            let (k, selected) = minted.select_fresh(b);
             let filtered = beside
                 .filter(move |a| matches!(**a, Event::Open(j, _) | Event::To(j, _) if j == k))
                 .node(b);
@@ -141,6 +135,7 @@ fn run(steps: &[Step], seed: Option<u64>) -> Outcome {
             let filtered = log(b, filtered);
             Some(b.anchor((k, selected, filtered)))
         });
+        b.depends(&opens, &[&router, &beside]);
         (events_in, opens)
     });
     let opened: Rc<RefCell<Vec<Opened>>> = Rc::default();

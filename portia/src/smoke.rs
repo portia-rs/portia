@@ -5,7 +5,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{Builder, CollectionPolicy, Lift, Runtime, Source};
+use crate::{Builder, CollectionPolicy, Lift, Router, Runtime, Source};
 
 /// Builds and drives the smoke graph on an empty runtime of either mode. A macro rather than a function generic over the mode: the
 /// closures here are made inside the body, and a function generic over the
@@ -271,6 +271,29 @@ macro_rules! smoke_graph {
     }};
 }
 
+/// A router with a select built beside it and one built in a construct, a
+/// dispatch to each, and a collection that takes the second out.
+macro_rules! smoke_router {
+    ($new:expr) => {{
+        let mut graph = $new;
+        let (n_in, open_in, held, _opened) = graph.build(|b| {
+            let (n, n_in) = b.input::<u32>();
+            let (open, open_in) = b.input::<u32>();
+            let router = Router::new(b, n, |v: &u32, keys| keys.push(v % 2));
+            let held = router.select(b, 0).hold(b, 0u32);
+            let opened = open.construct(b, move |b, k| router.select(b, k).hold(b, k));
+            b.depends(&opened, &[&router]);
+            (n_in, open_in, held, opened)
+        });
+        graph.send(open_in, 1);
+        graph.send(n_in, 4);
+        graph.send(n_in, 5);
+        graph.collect_garbage();
+        graph.send(n_in, 7);
+        assert_eq!(*graph.sample(held), 4);
+    }};
+}
+
 /// Stage 8, the I/O boundary, in one mode: a slot connected to an input and a
 /// burst folded into one event, a pump and a waker; and where the target
 /// has a `RemoteIo`, remote sends and remote transactions, pumped after
@@ -319,6 +342,9 @@ macro_rules! smoke_boundary {
 /// each mode the target has, and returns a sum of the final values.
 #[doc(hidden)]
 pub fn smoke() -> u32 {
+    smoke_router!(Runtime::local());
+    #[cfg(target_has_atomic = "ptr")]
+    smoke_router!(Runtime::threaded());
     let local = smoke_graph!(Runtime::local()) + smoke_boundary!(Runtime::local());
     #[cfg(target_has_atomic = "ptr")]
     let threaded = smoke_graph!(Runtime::threaded()) + smoke_boundary!(Runtime::threaded());

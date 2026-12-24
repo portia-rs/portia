@@ -218,6 +218,10 @@ pub trait Builder: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn extend_reach(&mut self, n: u32, reach: Vec<u32>);
 
+    /// Adds a new select to its router's table.
+    #[doc(hidden)]
+    fn enroll_select<K: Ord + 'static>(&mut self, router: u32, key: K, select: u32);
+
     /// The transaction that created node `n`.
     #[doc(hidden)]
     fn created(&self, n: u32) -> u64;
@@ -726,6 +730,10 @@ impl<M: Mode> Builder for BuildContext<M> {
         self.store.cold[n as usize].reach.extend(reach);
     }
 
+    fn enroll_select<K: Ord + 'static>(&mut self, router: u32, key: K, select: u32) {
+        BuildContext::enroll(self, router, key, select)
+    }
+
     fn created(&self, n: u32) -> u64 {
         self.store.hot[n as usize].created
     }
@@ -1032,6 +1040,10 @@ impl<'a> Builder for Portable<'a> {
 
     fn extend_reach(&mut self, n: u32, reach: Vec<u32>) {
         dispatch!(&mut self.arm, |b, _into| b.extend_reach(n, reach))
+    }
+
+    fn enroll_select<K: Ord + 'static>(&mut self, router: u32, key: K, select: u32) {
+        dispatch!(&mut self.arm, |b, _into| b.enroll(router, key, select))
     }
 
     fn created(&self, n: u32) -> u64 {

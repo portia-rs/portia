@@ -244,6 +244,7 @@ impl<M: Mode> BuildContext<M> {
                     let outer = self.store.relations[x as usize].deps[0];
                     self.prepare(outer);
                     let inner = self.selected_after(x);
+                    self.ensure_unordered(inner);
                     self.prepare(inner);
                 }
                 // A stateful cell's value after the instant is the pending

@@ -10,7 +10,9 @@
 
 use core::mem;
 
-use super::{COMMITS, Entry, Kind, LISTENERS, ON_STACK, START, Tx, WATCHED, slot, slot_mut};
+use super::{
+    COMMITS, Entry, Kind, LISTENERS, ON_STACK, ROUTER, START, Tx, WATCHED, slot, slot_mut,
+};
 use crate::build::BuildContext;
 use crate::mode::Mode;
 
@@ -132,6 +134,8 @@ impl<M: Mode> BuildContext<M> {
         s.starts.clear();
         s.order.clear();
         s.created.clear();
+        s.routers.clear();
+        s.hits.clear();
         s.commits.clear();
         s.memos.clear();
         s.relinks.clear();
@@ -204,6 +208,32 @@ impl<M: Mode> BuildContext<M> {
             None => self.mark_walk::<false>(0),
             Some(seed) => self.mark_walk::<true>(seed),
         }
+        if !self.s.routers.is_empty() {
+            self.resolve_routers();
+        }
+    }
+
+    /// Orders one select that a router hit, and what it reaches. One
+    /// created in this instant runs in the new-node phase instead.
+    ///
+    /// The select is a later root of the same depth-first walk. A later
+    /// root finishes later, so it and what only it reaches come earlier in
+    /// the evaluation order than anything they reach that was ordered
+    /// before, and the order stays topological.
+    pub(super) fn mark_select(&mut self, select: u32) {
+        let tx = self.tx;
+        let h = &mut self.store.hot[select as usize];
+        if h.mark == tx || h.created == tx {
+            return;
+        }
+        h.mark = tx;
+        match self.s.shuffle {
+            None => self.walk_from::<false, true>(0, select),
+            Some(seed) => self.walk_from::<true, true>(seed, select),
+        }
+        self.store.hot[select as usize].pos = self.s.order.len() as u32;
+        self.s.order.push(select);
+        count!(self.s, ordered);
     }
 
     /// An iterative depth-first walk from each started node's dependents.
@@ -215,72 +245,94 @@ impl<M: Mode> BuildContext<M> {
     /// switch_streams for relink and does not descend into them, since they
     /// are not its dependents.
     ///
+    /// The walk stops at a router and queues it: `resolve_routers` goes on
+    /// from the selects its event names.
+    ///
     /// The node being walked and its position in its dependents list stay
     /// in locals; only its ancestors wait on the reused stack, so a node
     /// with one dependent costs one push and one pop.
     fn mark_walk<const SHUFFLE: bool>(&mut self, seed: u64) {
-        let tx = self.tx;
-        let BuildContext { store, s, .. } = self;
-        let starts = s.starts.len();
+        let starts = self.s.starts.len();
         let first = if SHUFFLE && starts > 1 {
-            rotation(seed, tx, u32::MAX, starts)
+            rotation(seed, self.tx, u32::MAX, starts)
         } else {
             0
         };
         for r in 0..starts {
-            let start = s.starts[if SHUFFLE { (r + first) % starts } else { r }];
-            let (mut n, mut k) = (start, 0usize);
-            loop {
-                let dependents = &store.relations[n as usize].dependents;
-                let len = dependents.len();
-                if k < len {
-                    let at = if SHUFFLE {
-                        (k + rotation(seed, tx, n, len)) % len
-                    } else {
-                        k
-                    };
-                    let d = dependents[at];
-                    k += 1;
-                    let h = &mut store.hot[d as usize];
-                    if h.mark != tx {
-                        h.mark = tx;
-                        h.flags |= ON_STACK;
-                        if h.flags & WATCHED != 0 {
-                            // The outer of switch_streams: its selection
-                            // may change at this instant, so they relink at
-                            // commit. They are not its dependents.
-                            for w in 0..store.cold[d as usize].watchers.len() {
-                                let w = store.cold[d as usize].watchers[w];
-                                let c = &mut store.cold[w as usize];
-                                if c.relink != tx {
-                                    c.relink = tx;
-                                    s.relinks.push(w);
-                                }
+            let start = self.s.starts[if SHUFFLE { (r + first) % starts } else { r }];
+            self.walk_from::<SHUFFLE, false>(seed, start);
+        }
+    }
+
+    /// The walk from one root, a started node, or with `LATE` a select,
+    /// by when a construct upstream of its router may have created nodes.
+    /// The root itself is not ordered.
+    #[inline(always)]
+    fn walk_from<const SHUFFLE: bool, const LATE: bool>(&mut self, seed: u64, start: u32) {
+        let tx = self.tx;
+        let BuildContext { store, s, .. } = self;
+        let (mut n, mut k) = (start, 0usize);
+        loop {
+            let dependents = &store.relations[n as usize].dependents;
+            let len = dependents.len();
+            if k < len {
+                let at = if SHUFFLE {
+                    (k + rotation(seed, tx, n, len)) % len
+                } else {
+                    k
+                };
+                let d = dependents[at];
+                k += 1;
+                let h = &mut store.hot[d as usize];
+                if LATE && h.created == tx {
+                    // It runs in the new-node phase.
+                    continue;
+                }
+                if h.mark != tx {
+                    let mut from = 0;
+                    h.mark = tx;
+                    h.flags |= ON_STACK;
+                    if h.flags & (WATCHED | ROUTER) != 0 {
+                        if h.flags & ROUTER != 0 {
+                            // Which of its dependents fire isn't known
+                            // until it runs, so none is visited yet.
+                            s.routers.push(d);
+                            from = usize::MAX;
+                        }
+                        // The outer of switch_streams: its selection
+                        // may change at this instant, so they relink at
+                        // commit. They are not its dependents.
+                        for w in 0..store.cold[d as usize].watchers.len() {
+                            let w = store.cold[d as usize].watchers[w];
+                            let c = &mut store.cold[w as usize];
+                            if c.relink != tx {
+                                c.relink = tx;
+                                s.relinks.push(w);
                             }
                         }
-                        s.stack.push((n, k as u32));
-                        (n, k) = (d, 0);
-                    } else {
-                        // A backstop: closing a loop and relinking a switch
-                        // refuse cycles first.
-                        assert!(
-                            h.flags & ON_STACK == 0,
-                            "portia: a same-instant cycle reached marking at node {d}"
-                        );
                     }
+                    s.stack.push((n, k as u32));
+                    (n, k) = (d, from);
                 } else {
-                    // `n` is finished. The start, at the bottom, is not
-                    // ordered.
-                    let Some((parent, visited)) = s.stack.pop() else {
-                        break;
-                    };
-                    let h = &mut store.hot[n as usize];
-                    h.flags &= !ON_STACK;
-                    h.pos = s.order.len() as u32;
-                    s.order.push(n);
-                    count!(s, ordered);
-                    (n, k) = (parent, visited as usize);
+                    // A backstop: closing a loop and relinking a switch
+                    // refuse cycles first.
+                    assert!(
+                        h.flags & ON_STACK == 0,
+                        "portia: a same-instant cycle reached marking at node {d}"
+                    );
                 }
+            } else {
+                // `n` is finished. The start, at the bottom, is not
+                // ordered.
+                let Some((parent, visited)) = s.stack.pop() else {
+                    break;
+                };
+                let h = &mut store.hot[n as usize];
+                h.flags &= !ON_STACK;
+                h.pos = s.order.len() as u32;
+                s.order.push(n);
+                count!(s, ordered);
+                (n, k) = (parent, visited as usize);
             }
         }
     }
@@ -333,7 +385,12 @@ impl<M: Mode> BuildContext<M> {
                 }
             }
             Kind::SwitchCell => self.settle_switch_cell(n),
-            Kind::Stream | Kind::Hold | Kind::InPlace | Kind::SwitchStream | Kind::SplitCapture => {
+            Kind::Stream
+            | Kind::Hold
+            | Kind::InPlace
+            | Kind::SwitchStream
+            | Kind::SplitCapture
+            | Kind::Router => {
                 // The program leaves the arena while it runs, so it can be
                 // handed the whole build context; its data stays behind.
                 let ops = self.store.ops[n as usize];

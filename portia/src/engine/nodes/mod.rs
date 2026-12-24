@@ -10,6 +10,7 @@ use crate::mode::Mode;
 pub(crate) mod cell;
 pub(crate) mod construct;
 pub(crate) mod read;
+pub(crate) mod router;
 pub(crate) mod split;
 pub(crate) mod stream;
 pub(crate) mod switch;

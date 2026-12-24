@@ -101,7 +101,7 @@ where
     if b.store.hot[me as usize].flags & LINKED == 0 {
         b.link_inner(me);
         let inner = b.store.relations[me as usize].deps[0];
-        b.ensure(inner);
+        b.ensure_unordered(inner);
         b.queue_relink(me);
     }
     let inner = b.store.relations[me as usize].deps[0];
@@ -238,6 +238,7 @@ impl<M: Mode> BuildContext<M> {
         self.claim_affine(inner, n);
         self.link(inner, n);
         self.store.hot[n as usize].flags |= LINKED;
+        self.unrank(n);
     }
 
     /// A switch_stream over affine streams becomes the one consumer of
@@ -352,6 +353,7 @@ impl<M: Mode> BuildContext<M> {
         dependents.remove(p);
         self.store.relations[new as usize].dependents.push(n);
         self.store.relations[n as usize].deps[at] = new;
+        self.unrank(n);
         true
     }
 

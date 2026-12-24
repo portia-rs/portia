@@ -9,7 +9,7 @@ use gungraun::{
 };
 use std::hint::black_box;
 
-use portia_bench::{FanOut, Frame, Shallow};
+use portia_bench::{Dispatch, FanOut, Frame, Shallow};
 
 // A thousand transactions of the shallow shape, build included.
 #[library_benchmark]
@@ -43,7 +43,17 @@ fn fan_out() -> u64 {
     black_box(shape.sum())
 }
 
-library_benchmark_group!(name = shapes; benchmarks = shallow, frame, fan_out);
+// A thousand transactions of the dispatch shape, build included.
+#[library_benchmark]
+fn dispatch() -> u64 {
+    let mut shape = Dispatch::new();
+    for k in 0..1000 {
+        shape.send(black_box(k));
+    }
+    black_box(shape.checksum())
+}
+
+library_benchmark_group!(name = shapes; benchmarks = shallow, frame, fan_out, dispatch);
 
 main!(
     config = LibraryBenchmarkConfig::default()
