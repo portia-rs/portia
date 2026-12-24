@@ -20,6 +20,10 @@ pub(crate) struct Sched {
     /// The marking walk's stack: the ancestors of the node being walked,
     /// each with how many of its dependents it has visited.
     pub(crate) stack: Vec<(u32, u32)>,
+    /// The pull loop's stack: the nodes being pulled, each with how many of
+    /// its dependencies it has looked at. A pull inside a pull works above
+    /// its caller's part.
+    pub(crate) pulls: Vec<(u32, u32)>,
     /// Nodes created in this instant, in creation order.
     pub(crate) created: Vec<u32>,
     /// Nodes that commit at the end of this instant.

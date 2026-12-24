@@ -66,28 +66,55 @@ impl Passed {
 
 impl<M: Mode> BuildContext<M> {
     /// Makes sure `x` has run at this instant, running its dependencies
-    /// first. The fallback for the two dynamic cases, a read of a node the
+    /// first. The fallback for the dynamic cases, a read of a node the
     /// order has not reached yet (a switch_cell's new inner, read after the
     /// instant) and nodes created during this transaction; the evaluation
-    /// loop never calls it. A node in the order
-    /// is found by marking's `pos` and the loop's cursor, and a pulled entry
-    /// becomes node 0 so the loop skips it without a check. A node created
-    /// during this transaction carries two stamps of its own.
+    /// loop never calls it.
+    ///
+    /// A loop over a reused stack rather than recursion, since what has not
+    /// run yet can be as deep as the graph. Running a node can pull another
+    /// one, so a call works above whatever its caller left on the stack.
     pub(crate) fn ensure(&mut self, x: u32) {
+        if !self.begin_pull(x) {
+            return;
+        }
+        let base = self.s.pulls.len();
+        self.s.pulls.push((x, 0));
+        while self.s.pulls.len() > base {
+            let top = self.s.pulls.len() - 1;
+            let (n, k) = self.s.pulls[top];
+            if let Some(&d) = self.store.relations[n as usize].deps.get(k as usize) {
+                self.s.pulls[top].1 += 1;
+                if self.begin_pull(d) {
+                    self.s.pulls.push((d, 0));
+                }
+            } else {
+                self.eval_node(n);
+                self.end_pull(n);
+                self.s.pulls.truncate(top);
+            }
+        }
+    }
+
+    /// Whether `x` still has to run at this instant; if so, it is being
+    /// pulled from now on, and meeting it again is a cycle. A node in the
+    /// order is found by marking's `pos` and the loop's cursor. A node
+    /// created during this transaction carries two stamps of its own.
+    fn begin_pull(&mut self, x: u32) -> bool {
         let tx = self.tx;
         let h = &self.store.hot[x as usize];
         if h.mark == tx {
             let p = h.pos;
             // START is above every cursor: a started node ran at its send.
             if self.s.order_done || p > self.s.cursor {
-                return;
+                return false;
             }
             assert!(
                 p != self.s.cursor,
                 "portia: a same-instant cycle through a dynamic read at node {x}"
             );
             match self.s.order[p as usize] {
-                NOOP => return,
+                NOOP => return false,
                 IN_PROGRESS => {
                     panic!("portia: a same-instant cycle through a dynamic read at node {x}")
                 }
@@ -95,34 +122,34 @@ impl<M: Mode> BuildContext<M> {
             }
             count!(self.s, pulls);
             self.s.order[p as usize] = IN_PROGRESS;
-            self.ensure_deps(x);
-            self.eval_node(x);
-            self.s.order[p as usize] = NOOP;
+            true
         } else if h.created == tx {
-            let c = &self.store.cold[x as usize];
+            let c = &mut self.store.cold[x as usize];
             if c.done == tx {
-                return;
+                return false;
             }
             assert!(
                 c.pulling != tx,
                 "portia: a same-instant cycle among nodes created in this transaction at node {x}"
             );
+            c.pulling = tx;
             count!(self.s, new_nodes);
-            self.store.cold[x as usize].pulling = tx;
-            self.ensure_deps(x);
-            self.eval_node(x);
-            self.store.cold[x as usize].done = tx;
+            true
+        } else {
+            // The node is not affected at this instant: its slot is stale
+            // by stamp.
+            false
         }
-        // Otherwise the node is not affected at this instant: its slot is
-        // stale by stamp.
     }
 
-    fn ensure_deps(&mut self, x: u32) {
-        let mut k = 0;
-        while k < self.store.relations[x as usize].deps.len() {
-            let d = self.store.relations[x as usize].deps[k];
-            self.ensure(d);
-            k += 1;
+    /// `x`, which `begin_pull` began, has run. A pulled entry of the order
+    /// becomes node 0, so the evaluation loop skips it without a check.
+    fn end_pull(&mut self, x: u32) {
+        let h = &self.store.hot[x as usize];
+        if h.mark == self.tx {
+            self.s.order[h.pos as usize] = NOOP;
+        } else {
+            self.store.cold[x as usize].done = self.tx;
         }
     }
 
